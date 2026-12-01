@@ -783,6 +783,82 @@ impl EnsoComparativeDigest {
     }
 }
 
+/// Integrated Equatorial Pacific Niño-1+2/3/3.4/4, Trans-Niño Index (TNI),
+/// and 20°C thermocline slope diagnostic for an active ENSO state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnsoBasinDiagnostic {
+    pub year: i32,
+    pub season: String,
+    pub oni_celsius: f64,
+    pub phase: String,
+    pub flavor: String,
+    pub nino12_sst_anom_c: f64,
+    pub nino3_sst_anom_c: f64,
+    pub nino34_sst_anom_c: f64,
+    pub nino4_sst_anom_c: f64,
+    pub trans_nino_index_c: f64,
+    pub west_pac_thermocline_m: f64,
+    pub east_pac_thermocline_m: f64,
+    pub thermocline_slope_m: f64,
+}
+
+fn mean_box_sst_anomaly(
+    lon_min: f64,
+    lon_max: f64,
+    lat_min: f64,
+    lat_max: f64,
+    year: i32,
+    season_index: usize,
+    oni: f64,
+) -> f64 {
+    let mut sum = 0.0_f64;
+    let mut count = 0_usize;
+    for r in 0..4 {
+        let lat = lat_min + (lat_max - lat_min) * ((r as f64 + 0.5) / 4.0);
+        for c in 0..6 {
+            let lon = lon_min + (lon_max - lon_min) * ((c as f64 + 0.5) / 6.0);
+            sum += spatial_sst_anomaly_historical(lon, lat, year, season_index, oni);
+            count += 1;
+        }
+    }
+    if count > 0 {
+        sum / (count as f64)
+    } else {
+        0.0
+    }
+}
+
+/// Evaluates mean SST anomalies across official NOAA Niño 1+2, Niño 3, Niño 3.4, and Niño 4
+/// regions, the Trenberth–Stepaniak Trans-Niño Index (`TNI = Niño 1+2 - Niño 4`), and the
+/// zonal equatorial 20°C thermocline tilt.
+pub fn compute_enso_basin_diagnostic(
+    year: i32,
+    season_index: usize,
+    oni: f64,
+) -> EnsoBasinDiagnostic {
+    let nino12 = mean_box_sst_anomaly(-90.0, -80.0, -10.0, 0.0, year, season_index, oni);
+    let nino3 = mean_box_sst_anomaly(-150.0, -90.0, -5.0, 5.0, year, season_index, oni);
+    let nino34 = mean_box_sst_anomaly(-170.0, -120.0, -5.0, 5.0, year, season_index, oni);
+    let nino4 = mean_box_sst_anomaly(160.0, 210.0, -5.0, 5.0, year, season_index, oni);
+    let west_m = equatorial_20c_isotherm_depth_historical_m(150.0, year, oni);
+    let east_m = equatorial_20c_isotherm_depth_historical_m(275.0, year, oni);
+    EnsoBasinDiagnostic {
+        year,
+        season: SEASONS[season_index.min(11)].to_string(),
+        oni_celsius: oni,
+        phase: EnsoPhase::from_oni(oni).label().to_string(),
+        flavor: classify_historical_flavor(year, oni).label().to_string(),
+        nino12_sst_anom_c: (nino12 * 1000.0).round() / 1000.0,
+        nino3_sst_anom_c: (nino3 * 1000.0).round() / 1000.0,
+        nino34_sst_anom_c: (nino34 * 1000.0).round() / 1000.0,
+        nino4_sst_anom_c: (nino4 * 1000.0).round() / 1000.0,
+        trans_nino_index_c: ((nino12 - nino4) * 1000.0).round() / 1000.0,
+        west_pac_thermocline_m: (west_m * 100.0).round() / 100.0,
+        east_pac_thermocline_m: (east_m * 100.0).round() / 100.0,
+        thermocline_slope_m: ((west_m - east_m) * 100.0).round() / 100.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -920,5 +996,20 @@ mod tests {
         assert_eq!(EnsoPhase::from_oni(-0.7), EnsoPhase::WeakLaNina);
         assert_eq!(EnsoPhase::from_oni(-1.2), EnsoPhase::ModerateLaNina);
         assert_eq!(EnsoPhase::from_oni(-1.9), EnsoPhase::StrongLaNina);
+    }
+
+    #[test]
+    fn basin_diagnostic_separates_ep_1997_and_modoki_2009_via_trans_nino_index() {
+        let ep1997 = compute_enso_basin_diagnostic(1997, 11, 2.4);
+        let cp2009 = compute_enso_basin_diagnostic(2009, 11, 1.5);
+        assert!(ep1997.nino12_sst_anom_c > ep1997.nino4_sst_anom_c);
+        assert!(ep1997.trans_nino_index_c > 0.5, "1997 Canonical EP must have positive TNI");
+        assert!(
+            cp2009.trans_nino_index_c < ep1997.trans_nino_index_c - 1.5,
+            "2009 Modoki TNI ({:.2}) must be strongly below 1997 EP TNI ({:.2})",
+            cp2009.trans_nino_index_c,
+            ep1997.trans_nino_index_c
+        );
+        assert!(ep1997.thermocline_slope_m < compute_enso_basin_diagnostic(1973, 11, -2.0).thermocline_slope_m);
     }
 }

@@ -368,6 +368,120 @@ pub fn sample_velocity_at_depth_ms(
     (u.clamp(-2.6, 2.6), v.clamp(-2.6, 2.6))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurrentModulationRow {
+    pub id: String,
+    pub name: String,
+    pub basin: String,
+    pub regime: String,
+    pub focus_lon_deg: f64,
+    pub focus_lat_deg: f64,
+    pub neutral_speed_ms: f64,
+    pub active_speed_ms: f64,
+    pub speed_delta_ms: f64,
+    pub speed_ratio_pct: f64,
+    pub active_u_ms: f64,
+    pub active_v_ms: f64,
+    pub specific_ke_m2_s2: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurrentEnsoBudget {
+    pub oni_celsius: f64,
+    pub mean_surface_speed_ms: f64,
+    pub total_surface_ke_m2_s2: f64,
+    pub rows: Vec<CurrentModulationRow>,
+}
+
+fn regime_label(r: ThermalRegime) -> &'static str {
+    match r {
+        ThermalRegime::Warm => "Warm",
+        ThermalRegime::Cold => "Cold",
+        ThermalRegime::SubsurfaceEquatorial => "Subsurface",
+        ThermalRegime::Circumpolar => "Circumpolar",
+    }
+}
+
+/// Evaluates core velocity, ENSO modulation delta vs. neutral (`ONI = 0.0`), and
+/// specific kinetic energy `0.5 * |V|^2` across all 14 `MAJOR_CURRENTS`.
+pub fn compute_current_enso_budget(oni: f64) -> CurrentEnsoBudget {
+    let mut rows = Vec::with_capacity(MAJOR_CURRENTS.len());
+    let mut surf_speed_sum = 0.0_f64;
+    let mut surf_ke_sum = 0.0_f64;
+    let mut surf_count = 0_usize;
+
+    for cur in MAJOR_CURRENTS {
+        let include_sub = cur.regime == ThermalRegime::SubsurfaceEquatorial;
+        let (nu, nv) = sample_velocity_at_depth_ms(cur.focus_lon_deg, cur.focus_lat_deg, 0.0, include_sub);
+        let (au, av) = sample_velocity_at_depth_ms(cur.focus_lon_deg, cur.focus_lat_deg, oni, include_sub);
+        let n_spd = nu.hypot(nv);
+        let a_spd = au.hypot(av);
+        let ke = 0.5 * (au * au + av * av);
+        if !include_sub {
+            surf_speed_sum += a_spd;
+            surf_ke_sum += ke;
+            surf_count += 1;
+        }
+        rows.push(CurrentModulationRow {
+            id: cur.id.to_string(),
+            name: cur.name.to_string(),
+            basin: cur.basin.to_string(),
+            regime: regime_label(cur.regime).to_string(),
+            focus_lon_deg: cur.focus_lon_deg,
+            focus_lat_deg: cur.focus_lat_deg,
+            neutral_speed_ms: (n_spd * 1000.0).round() / 1000.0,
+            active_speed_ms: (a_spd * 1000.0).round() / 1000.0,
+            speed_delta_ms: ((a_spd - n_spd) * 1000.0).round() / 1000.0,
+            speed_ratio_pct: (((a_spd / n_spd.max(1e-6)) * 100.0) * 10.0).round() / 10.0,
+            active_u_ms: (au * 1000.0).round() / 1000.0,
+            active_v_ms: (av * 1000.0).round() / 1000.0,
+            specific_ke_m2_s2: (ke * 10000.0).round() / 10000.0,
+        });
+    }
+
+    CurrentEnsoBudget {
+        oni_celsius: oni,
+        mean_surface_speed_ms: if surf_count > 0 {
+            ((surf_speed_sum / surf_count as f64) * 1000.0).round() / 1000.0
+        } else {
+            0.0
+        },
+        total_surface_ke_m2_s2: (surf_ke_sum * 10000.0).round() / 10000.0,
+        rows,
+    }
+}
+
+impl CurrentEnsoBudget {
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "id,name,basin,regime,focus_lon_deg,focus_lat_deg,neutral_speed_ms,active_speed_ms,speed_delta_ms,speed_ratio_pct,active_u_ms,active_v_ms,specific_ke_m2_s2\n",
+        );
+        for r in &self.rows {
+            out.push_str(&format!(
+                "{},\"{}\",\"{}\",{},{:.1},{:.1},{:.3},{:.3},{:+.3},{:.1},{:+.3},{:+.3},{:.4}\n",
+                r.id,
+                r.name.replace('"', "\"\""),
+                r.basin.replace('"', "\"\""),
+                r.regime,
+                r.focus_lon_deg,
+                r.focus_lat_deg,
+                r.neutral_speed_ms,
+                r.active_speed_ms,
+                r.speed_delta_ms,
+                r.speed_ratio_pct,
+                r.active_u_ms,
+                r.active_v_ms,
+                r.specific_ke_m2_s2,
+            ));
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,5 +511,28 @@ mod tests {
             u_sub > u_eq_surf + 0.5,
             "Including subsurface Cromwell EUC should add strong eastward velocity on equator"
         );
+    }
+
+    #[test]
+    fn current_enso_budget_tracks_all_14_currents_and_exports_csv_json() {
+        let el_nino = compute_current_enso_budget(2.5);
+        let neutral = compute_current_enso_budget(0.0);
+        assert_eq!(el_nino.rows.len(), MAJOR_CURRENTS.len());
+        assert_eq!(el_nino.rows.len(), 14);
+        assert!(el_nino.mean_surface_speed_ms > 0.0);
+        assert!(el_nino.total_surface_ke_m2_s2 > 0.0);
+
+        let necc_en = el_nino.rows.iter().find(|r| r.id == "necc_pacific").expect("necc");
+        let necc_0 = neutral.rows.iter().find(|r| r.id == "necc_pacific").expect("necc");
+        assert!(necc_en.active_speed_ms > necc_0.active_speed_ms);
+        assert!(necc_en.speed_delta_ms > 0.0);
+
+        let csv = el_nino.to_csv();
+        assert!(csv.starts_with("id,name,basin,regime,"));
+        assert_eq!(csv.lines().count(), 15);
+        let json = el_nino.to_json_pretty().expect("serialize current budget");
+        let parsed: CurrentEnsoBudget =
+            serde_json::from_str(&json).expect("deserialize current budget");
+        assert_eq!(parsed.rows.len(), 14);
     }
 }

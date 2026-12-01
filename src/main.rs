@@ -21,10 +21,10 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use pelagic_globe::app::{render_headless_screenshot, PelagicGlobeApp};
-use pelagic_globe::currents::MAJOR_CURRENTS;
+use pelagic_globe::currents::{compute_current_enso_budget, MAJOR_CURRENTS};
 use pelagic_globe::enso::{
-    build_enso_comparative_digest, equatorial_20c_isotherm_depth_historical_m, export_oni_csv,
-    EnsoPhase, ENSO_PRESETS, SEASONS,
+    build_enso_comparative_digest, compute_enso_basin_diagnostic,
+    equatorial_20c_isotherm_depth_historical_m, export_oni_csv, EnsoPhase, ENSO_PRESETS, SEASONS,
 };
 use pelagic_globe::globe_wgsl::build_spilhaus_globe_mesh;
 use pelagic_globe::icon::app_egui_icon;
@@ -77,6 +77,18 @@ struct Cli {
     /// Export Niño-3.4 / thermocline comparative digest across historical ENSO events to JSON and exit
     #[arg(long)]
     dump_enso_digest_json: Option<PathBuf>,
+
+    /// Export 14-current ENSO velocity modulation & specific EKE budget to CSV and exit
+    #[arg(long)]
+    dump_currents_csv: Option<PathBuf>,
+
+    /// Export 14-current ENSO velocity modulation & specific EKE budget to JSON and exit
+    #[arg(long)]
+    dump_currents_json: Option<PathBuf>,
+
+    /// Export Niño 1+2/3/3.4/4, Trans-Niño Index (TNI) & thermocline slope JSON and exit
+    #[arg(long)]
+    dump_basin_diagnostic_json: Option<PathBuf>,
 
     /// Export a standalone conformal Spilhaus World Ocean SVG layer for the active ONI state
     #[arg(long)]
@@ -184,6 +196,56 @@ fn main() -> eframe::Result<()> {
             }
         }
         println!("Wrote ENSO comparative digest JSON to {}", path.display());
+        return Ok(());
+    }
+
+    if let Some(path) = &cli.dump_currents_csv {
+        let budget = compute_current_enso_budget(snapshot.oni_celsius);
+        if let Err(err) = fs::write(path, budget.to_csv()) {
+            eprintln!("Failed to write currents budget CSV {}: {err}", path.display());
+            std::process::exit(1);
+        }
+        println!("Wrote 14-current ENSO & EKE budget CSV to {}", path.display());
+        return Ok(());
+    }
+
+    if let Some(path) = &cli.dump_currents_json {
+        let budget = compute_current_enso_budget(snapshot.oni_celsius);
+        match budget.to_json_pretty() {
+            Ok(json) => {
+                if let Err(err) = fs::write(path, json) {
+                    eprintln!("Failed to write currents budget JSON {}: {err}", path.display());
+                    std::process::exit(1);
+                }
+            }
+            Err(err) => {
+                eprintln!("Failed to serialize currents budget JSON: {err}");
+                std::process::exit(1);
+            }
+        }
+        println!("Wrote 14-current ENSO & EKE budget JSON to {}", path.display());
+        return Ok(());
+    }
+
+    if let Some(path) = &cli.dump_basin_diagnostic_json {
+        let diag = compute_enso_basin_diagnostic(
+            snapshot.year,
+            snapshot.season_index,
+            snapshot.oni_celsius,
+        );
+        match serde_json::to_string_pretty(&diag) {
+            Ok(json) => {
+                if let Err(err) = fs::write(path, json) {
+                    eprintln!("Failed to write basin diagnostic JSON {}: {err}", path.display());
+                    std::process::exit(1);
+                }
+            }
+            Err(err) => {
+                eprintln!("Failed to serialize basin diagnostic JSON: {err}");
+                std::process::exit(1);
+            }
+        }
+        println!("Wrote Niño 1+2/3/3.4/4 & TNI diagnostic JSON to {}", path.display());
         return Ok(());
     }
 
@@ -325,5 +387,33 @@ mod tests {
         .expect("clap parses episode and negative ONI");
         assert_eq!(parsed.episode.as_deref(), Some("lanina-1973"));
         assert_eq!(parsed.oni, Some(-2.0));
+    }
+
+    #[test]
+    fn cli_parses_currents_and_basin_diagnostic_export_flags() {
+        let parsed = Cli::try_parse_from([
+            "pelagic-globe",
+            "--episode",
+            "modoki-2009",
+            "--dump-currents-csv",
+            "exports/currents.csv",
+            "--dump-currents-json",
+            "exports/currents.json",
+            "--dump-basin-diagnostic-json",
+            "exports/basin.json",
+        ])
+        .expect("clap parses current & basin diagnostic export flags");
+        assert_eq!(
+            parsed.dump_currents_csv,
+            Some(PathBuf::from("exports/currents.csv"))
+        );
+        assert_eq!(
+            parsed.dump_currents_json,
+            Some(PathBuf::from("exports/currents.json"))
+        );
+        assert_eq!(
+            parsed.dump_basin_diagnostic_json,
+            Some(PathBuf::from("exports/basin.json"))
+        );
     }
 }

@@ -20,12 +20,13 @@
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 use crate::coastlines::{WorldLandMask, CONTINENT_POLYLINES};
-use crate::currents::{sample_velocity_ms, MAJOR_CURRENTS};
+use crate::currents::{compute_current_enso_budget, sample_velocity_ms, MAJOR_CURRENTS};
 use crate::enso::{
     build_enso_comparative_digest, classify_historical_flavor, climatological_sst_c,
-    equatorial_20c_isotherm_depth_historical_m, latest_valid_season_for_year, lookup_oni,
-    lookup_oni_clamped, spatial_sst_anomaly_historical, tropical_pacific_20c_isotherm_depth_m,
-    EnsoPhase, END_YEAR, ENSO_PRESETS, NINO_BOXES, SEASONS, START_YEAR,
+    compute_enso_basin_diagnostic, equatorial_20c_isotherm_depth_historical_m,
+    latest_valid_season_for_year, lookup_oni, lookup_oni_clamped, spatial_sst_anomaly_historical,
+    tropical_pacific_20c_isotherm_depth_m, EnsoPhase, END_YEAR, ENSO_PRESETS, NINO_BOXES, SEASONS,
+    START_YEAR,
 };
 use crate::raster::{
     erddap_oisst_supported, fetch_live_noaa_erddap, FieldSource, SatelliteRasterGrid,
@@ -255,9 +256,11 @@ pub struct PelagicGlobeApp {
     export_prefix: String,
     status_note: String,
     pub show_about_window: bool,
+    pub show_basin_budget_modal: bool,
     pub command_palette_open: bool,
     command_palette_just_opened: bool,
     command_palette_query: String,
+    command_palette_selected: usize,
 }
 
 impl PelagicGlobeApp {
@@ -375,9 +378,11 @@ impl PelagicGlobeApp {
             export_prefix: "pelagic_globe".to_string(),
             status_note,
             show_about_window: false,
+            show_basin_budget_modal: false,
             command_palette_open: false,
             command_palette_just_opened: false,
             command_palette_query: String::new(),
+            command_palette_selected: 0,
         }
     }
 
@@ -1562,6 +1567,8 @@ impl PelagicGlobeApp {
                     if self.command_palette_open {
                         self.command_palette_open = false;
                         self.command_palette_just_opened = false;
+                    } else if self.show_basin_budget_modal {
+                        self.show_basin_budget_modal = false;
                     } else if self.show_about_window {
                         self.show_about_window = false;
                     }
@@ -1590,6 +1597,9 @@ impl PelagicGlobeApp {
             if toggle_palette {
                 self.command_palette_open = !self.command_palette_open;
                 self.command_palette_just_opened = self.command_palette_open;
+                if self.command_palette_open {
+                    self.command_palette_selected = 0;
+                }
             }
             if key_play_pause {
                 self.timeline_playing = !self.timeline_playing;
@@ -1713,6 +1723,13 @@ impl PelagicGlobeApp {
                     }
                 }
                 ui.separator();
+                if ui
+                    .selectable_label(self.show_basin_budget_modal, "Basin & Currents")
+                    .on_hover_text("Inspect Niño 1+2/3/3.4/4, Trans-Niño Index (TNI), and 14-current ENSO modulation & EKE budget")
+                    .clicked()
+                {
+                    self.show_basin_budget_modal = !self.show_basin_budget_modal;
+                }
                 if ui.button("About [F1]").clicked() {
                     self.show_about_window = !self.show_about_window;
                 }
@@ -1723,6 +1740,9 @@ impl PelagicGlobeApp {
                 {
                     self.command_palette_open = !self.command_palette_open;
                     self.command_palette_just_opened = self.command_palette_open;
+                    if self.command_palette_open {
+                        self.command_palette_selected = 0;
+                    }
                 }
             });
         });
@@ -2572,6 +2592,91 @@ impl PelagicGlobeApp {
         });
 
         self.render_command_palette(ctx);
+        if self.show_basin_budget_modal {
+            let mut open = self.show_basin_budget_modal;
+            let diag = compute_enso_basin_diagnostic(
+                self.state.year,
+                self.state.season_index,
+                self.state.oni_celsius,
+            );
+            let budget = compute_current_enso_budget(self.state.oni_celsius);
+            let mut exp_csv = false;
+            let mut exp_json = false;
+            egui::Window::new("Equatorial Niño-Box, TNI & 14-Current ENSO Budget")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(760.0)
+                .max_height(520.0)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {} | ONI {:+.1}°C ({}) | Flavor: {}",
+                            diag.year, diag.season, diag.oni_celsius, diag.phase, diag.flavor
+                        ))
+                        .strong(),
+                    );
+                    ui.label(format!(
+                        "Niño 1+2: {:+.2}°C  |  Niño 3: {:+.2}°C  |  Niño 3.4: {:+.2}°C  |  Niño 4: {:+.2}°C  |  TNI (1+2 − 4): {:+.2}°C",
+                        diag.nino12_sst_anom_c,
+                        diag.nino3_sst_anom_c,
+                        diag.nino34_sst_anom_c,
+                        diag.nino4_sst_anom_c,
+                        diag.trans_nino_index_c
+                    ));
+                    ui.label(format!(
+                        "20°C Thermocline: West Pac {:.1} m vs East Pac {:.1} m (Zonal Tilt {:.1} m)  |  Mean Surface |V|: {:.3} m/s  |  Total EKE: {:.3} m²/s²",
+                        diag.west_pac_thermocline_m,
+                        diag.east_pac_thermocline_m,
+                        diag.thermocline_slope_m,
+                        budget.mean_surface_speed_ms,
+                        budget.total_surface_ke_m2_s2
+                    ));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("Export Current Budget CSV").clicked() {
+                            exp_csv = true;
+                        }
+                        if ui.small_button("Export Current Budget JSON").clicked() {
+                            exp_json = true;
+                        }
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
+                        egui::Grid::new("pelagic_current_budget_grid")
+                            .striped(true)
+                            .spacing([10.0, 4.0])
+                            .show(ui, |ui| {
+                                ui.strong("Current");
+                                ui.strong("Basin");
+                                ui.strong("Neutral |V|");
+                                ui.strong("Active |V|");
+                                ui.strong("Δ|V|");
+                                ui.strong("Ratio");
+                                ui.strong("KE (m²/s²)");
+                                ui.end_row();
+                                for r in &budget.rows {
+                                    ui.label(&r.name);
+                                    ui.small(&r.basin);
+                                    ui.monospace(format!("{:.3}", r.neutral_speed_ms));
+                                    ui.monospace(format!("{:.3}", r.active_speed_ms));
+                                    ui.monospace(format!("{:+.3}", r.speed_delta_ms));
+                                    ui.monospace(format!("{:.1}%", r.speed_ratio_pct));
+                                    ui.monospace(format!("{:.4}", r.specific_ke_m2_s2));
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                });
+            if !open {
+                self.show_basin_budget_modal = false;
+            }
+            if exp_csv {
+                self.export_currents_budget_file(true);
+            } else if exp_json {
+                self.export_currents_budget_file(false);
+            }
+        }
         if self.show_about_window {
             let mut open = self.show_about_window;
             egui::Window::new("About PelagicGlobe")
@@ -2631,6 +2736,30 @@ impl PelagicGlobeApp {
             }) {
                 Ok(()) => self.status_note = format!("Exported ENSO comparative digest JSON -> {path}"),
                 Err(e) => self.status_note = format!("Digest JSON export failed: {e}"),
+            }
+        }
+    }
+
+    fn export_currents_budget_file(&mut self, as_csv: bool) {
+        let prefix = if self.export_prefix.trim().is_empty() {
+            "pelagic_globe"
+        } else {
+            self.export_prefix.trim()
+        };
+        let budget = compute_current_enso_budget(self.state.oni_celsius);
+        if as_csv {
+            let path = format!("{prefix}_currents_budget.csv");
+            match std::fs::write(&path, budget.to_csv()) {
+                Ok(()) => self.status_note = format!("Exported 14-current ENSO budget CSV -> {path}"),
+                Err(e) => self.status_note = format!("Current budget CSV export failed: {e}"),
+            }
+        } else {
+            let path = format!("{prefix}_currents_budget.json");
+            match budget.to_json_pretty().and_then(|j| {
+                std::fs::write(&path, j).map_err(serde_json::Error::io)
+            }) {
+                Ok(()) => self.status_note = format!("Exported 14-current ENSO budget JSON -> {path}"),
+                Err(e) => self.status_note = format!("Current budget JSON export failed: {e}"),
             }
         }
     }
@@ -2745,6 +2874,24 @@ impl PelagicGlobeApp {
                 subtitle: "Write Jacobian-rotated Spilhaus World Ocean SVG".into(),
                 action: PelagicPaletteAction::ExportSpilhausSvg,
             },
+            PelagicPaletteEntry {
+                category: "Analysis",
+                title: "Inspect Niño 1+2/3/3.4/4, TNI & 14-Current ENSO Budget".into(),
+                subtitle: "View Trans-Niño Index, zonal thermocline tilt, and current EKE modulation".into(),
+                action: PelagicPaletteAction::InspectBasinBudget,
+            },
+            PelagicPaletteEntry {
+                category: "Export",
+                title: "Export 14-Current ENSO & EKE Budget CSV".into(),
+                subtitle: "Write surface current speed delta and specific kinetic energy CSV".into(),
+                action: PelagicPaletteAction::ExportCurrentsCsv,
+            },
+            PelagicPaletteEntry {
+                category: "Export",
+                title: "Export 14-Current ENSO & EKE Budget JSON".into(),
+                subtitle: "Write structured 14-current ENSO modulation and EKE budget JSON".into(),
+                action: PelagicPaletteAction::ExportCurrentsJson,
+            },
         ];
 
         for preset in ENSO_PRESETS {
@@ -2830,6 +2977,15 @@ impl PelagicGlobeApp {
                     Err(e) => self.status_note = format!("SVG export failed: {e}"),
                 }
             }
+            PelagicPaletteAction::InspectBasinBudget => {
+                self.show_basin_budget_modal = true;
+            }
+            PelagicPaletteAction::ExportCurrentsCsv => {
+                self.export_currents_budget_file(true);
+            }
+            PelagicPaletteAction::ExportCurrentsJson => {
+                self.export_currents_budget_file(false);
+            }
         }
     }
 
@@ -2838,7 +2994,13 @@ impl PelagicGlobeApp {
             return;
         }
         let mut keep_open = true;
-        let enter_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let (up_pressed, down_pressed, enter_pressed) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::Enter),
+            )
+        });
         let entries = self.build_palette_entries();
         let q = self.command_palette_query.trim();
         let mut scored: Vec<(i32, usize)> = entries
@@ -2850,6 +3012,23 @@ impl PelagicGlobeApp {
             })
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let visible_len = scored.len().min(16);
+        if visible_len > 0 {
+            self.command_palette_selected = self.command_palette_selected.min(visible_len - 1);
+            if up_pressed {
+                self.command_palette_selected = if self.command_palette_selected == 0 {
+                    visible_len - 1
+                } else {
+                    self.command_palette_selected - 1
+                };
+            }
+            if down_pressed {
+                self.command_palette_selected = (self.command_palette_selected + 1) % visible_len;
+            }
+        } else {
+            self.command_palette_selected = 0;
+        }
 
         let mut activated: Option<PelagicPaletteAction> = None;
         egui::Window::new("Quick-Jump Ocean & ENSO Palette (Ctrl+K)")
@@ -2871,25 +3050,32 @@ impl PelagicGlobeApp {
                         resp.request_focus();
                         self.command_palette_just_opened = false;
                     }
+                    if resp.changed() {
+                        self.command_palette_selected = 0;
+                    }
                     if ui.small_button("Clear").clicked() {
                         self.command_palette_query.clear();
+                        self.command_palette_selected = 0;
                         resp.request_focus();
                     }
                 });
                 ui.separator();
 
-                let first_match = scored.first().map(|&(_, idx)| entries[idx].action.clone());
+                let selected_match = scored
+                    .get(self.command_palette_selected)
+                    .map(|&(_, idx)| entries[idx].action.clone());
                 egui::ScrollArea::vertical()
                     .max_height(340.0)
                     .show(ui, |ui| {
                         if scored.is_empty() {
                             ui.small("No matching Spilhaus modes, ENSO episodes, overlays, or exports.");
                         } else {
-                            for &(_, idx) in scored.iter().take(16) {
+                            for (row_idx, &(_, idx)) in scored.iter().take(16).enumerate() {
                                 let entry = &entries[idx];
+                                let is_sel = row_idx == self.command_palette_selected;
                                 let resp = ui
                                     .selectable_label(
-                                        false,
+                                        is_sel,
                                         format!("[{}] {}", entry.category, entry.title),
                                     )
                                     .on_hover_text(&entry.subtitle);
@@ -2904,9 +3090,11 @@ impl PelagicGlobeApp {
                             }
                         }
                     });
+                ui.separator();
+                ui.small("Up/Down: Navigate  |  Enter: Execute  |  Esc: Close");
 
                 if activated.is_none() && enter_pressed {
-                    activated = first_match;
+                    activated = selected_match;
                 }
             });
 
@@ -2935,6 +3123,9 @@ enum PelagicPaletteAction {
     ExportDigestJson,
     ExportOniCsv,
     ExportSpilhausSvg,
+    InspectBasinBudget,
+    ExportCurrentsCsv,
+    ExportCurrentsJson,
 }
 
 #[derive(Debug, Clone)]
@@ -3334,5 +3525,26 @@ mod tests {
             .expect("subsequence match");
         assert!(sub > seq);
         assert!(fuzzy_match_score("xqzv", "Conformal Spilhaus World Ocean Square").is_none());
+    }
+
+    #[test]
+    fn command_palette_arrow_navigation_and_basin_modal_work() {
+        let mut app = PelagicGlobeApp::new_headless(SimulationSnapshot::default(), None);
+        let ctx = egui::Context::default();
+        run_app_key(&mut app, &ctx, egui::Key::K, egui::Modifiers::COMMAND);
+        assert!(app.command_palette_open);
+        assert_eq!(app.command_palette_selected, 0);
+
+        run_app_key(&mut app, &ctx, egui::Key::ArrowDown, egui::Modifiers::NONE);
+        assert_eq!(app.command_palette_selected, 1);
+        run_app_key(&mut app, &ctx, egui::Key::ArrowUp, egui::Modifiers::NONE);
+        assert_eq!(app.command_palette_selected, 0);
+
+        app.apply_palette_action(&PelagicPaletteAction::InspectBasinBudget);
+        assert!(app.show_basin_budget_modal);
+        run_app_key(&mut app, &ctx, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!app.command_palette_open);
+        run_app_key(&mut app, &ctx, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!app.show_basin_budget_modal);
     }
 }
