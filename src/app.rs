@@ -20,7 +20,10 @@
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
 use crate::coastlines::{WorldLandMask, CONTINENT_POLYLINES};
-use crate::currents::{compute_current_enso_budget, sample_velocity_ms, MAJOR_CURRENTS};
+use crate::currents::{
+    compute_current_enso_budget, compute_lagrangian_ensemble_report, sample_velocity_ms,
+    LagrangianEnsembleReport, MAJOR_CURRENTS,
+};
 use crate::enso::{
     build_enso_comparative_digest, classify_historical_flavor, climatological_sst_c,
     compute_enso_basin_diagnostic, equatorial_20c_isotherm_depth_historical_m,
@@ -257,6 +260,9 @@ pub struct PelagicGlobeApp {
     status_note: String,
     pub show_about_window: bool,
     pub show_basin_budget_modal: bool,
+    pub basin_modal_tab: usize,
+    pub drifter_ensemble_days: f64,
+    pub drifter_ensemble_cache: Option<(i32, usize, i32, i32, LagrangianEnsembleReport)>,
     pub command_palette_open: bool,
     command_palette_just_opened: bool,
     command_palette_query: String,
@@ -379,6 +385,9 @@ impl PelagicGlobeApp {
             status_note,
             show_about_window: false,
             show_basin_budget_modal: false,
+            basin_modal_tab: 0,
+            drifter_ensemble_days: 60.0,
+            drifter_ensemble_cache: None,
             command_palette_open: false,
             command_palette_just_opened: false,
             command_palette_query: String::new(),
@@ -2602,14 +2611,43 @@ impl PelagicGlobeApp {
             let budget = compute_current_enso_budget(self.state.oni_celsius);
             let mut exp_csv = false;
             let mut exp_json = false;
-            egui::Window::new("Equatorial Niño-Box, TNI & 14-Current ENSO Budget")
+            let mut exp_drifter_csv = false;
+            let mut exp_drifter_json = false;
+            let mut recompute_drifters = false;
+            let oni_key = (self.state.oni_celsius * 100.0).round() as i32;
+            let days_key = (self.drifter_ensemble_days * 10.0).round() as i32;
+            if self.basin_modal_tab == 1 {
+                let needs_refresh = self.drifter_ensemble_cache.as_ref().map_or(true, |c| {
+                    c.0 != self.state.year
+                        || c.1 != self.state.season_index
+                        || c.2 != oni_key
+                        || c.3 != days_key
+                });
+                if needs_refresh {
+                    let rep = compute_lagrangian_ensemble_report(
+                        self.state.year,
+                        self.state.season_index,
+                        self.state.oni_celsius,
+                        self.drifter_ensemble_days,
+                        6.0,
+                    );
+                    self.drifter_ensemble_cache =
+                        Some((self.state.year, self.state.season_index, oni_key, days_key, rep));
+                }
+            }
+            egui::Window::new("Equatorial Niño-Box, 14-Current Budget & RK4 Lagrangian Drifters")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(true)
-                .default_width(760.0)
-                .max_height(520.0)
+                .default_width(820.0)
+                .max_height(550.0)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.basin_modal_tab, 0, "Niño Boxes & 14-Current Budget");
+                        ui.selectable_value(&mut self.basin_modal_tab, 1, "RK4 Lagrangian Drifter Ensemble");
+                    });
+                    ui.separator();
                     ui.label(
                         RichText::new(format!(
                             "{} {} | ONI {:+.1}°C ({}) | Flavor: {}",
@@ -2617,64 +2655,130 @@ impl PelagicGlobeApp {
                         ))
                         .strong(),
                     );
-                    ui.label(format!(
-                        "Niño 1+2: {:+.2}°C  |  Niño 3: {:+.2}°C  |  Niño 3.4: {:+.2}°C  |  Niño 4: {:+.2}°C  |  TNI (1+2 − 4): {:+.2}°C",
-                        diag.nino12_sst_anom_c,
-                        diag.nino3_sst_anom_c,
-                        diag.nino34_sst_anom_c,
-                        diag.nino4_sst_anom_c,
-                        diag.trans_nino_index_c
-                    ));
-                    ui.label(format!(
-                        "20°C Thermocline: West Pac {:.1} m vs East Pac {:.1} m (Zonal Tilt {:.1} m)  |  Mean Surface |V|: {:.3} m/s  |  Total EKE: {:.3} m²/s²",
-                        diag.west_pac_thermocline_m,
-                        diag.east_pac_thermocline_m,
-                        diag.thermocline_slope_m,
-                        budget.mean_surface_speed_ms,
-                        budget.total_surface_ke_m2_s2
-                    ));
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.small_button("Export Current Budget CSV").clicked() {
-                            exp_csv = true;
-                        }
-                        if ui.small_button("Export Current Budget JSON").clicked() {
-                            exp_json = true;
-                        }
-                    });
-                    ui.separator();
-                    egui::ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
-                        egui::Grid::new("pelagic_current_budget_grid")
-                            .striped(true)
-                            .spacing([10.0, 4.0])
-                            .show(ui, |ui| {
-                                ui.strong("Current");
-                                ui.strong("Basin");
-                                ui.strong("Neutral |V|");
-                                ui.strong("Active |V|");
-                                ui.strong("Δ|V|");
-                                ui.strong("Ratio");
-                                ui.strong("KE (m²/s²)");
-                                ui.end_row();
-                                for r in &budget.rows {
-                                    ui.label(&r.name);
-                                    ui.small(&r.basin);
-                                    ui.monospace(format!("{:.3}", r.neutral_speed_ms));
-                                    ui.monospace(format!("{:.3}", r.active_speed_ms));
-                                    ui.monospace(format!("{:+.3}", r.speed_delta_ms));
-                                    ui.monospace(format!("{:.1}%", r.speed_ratio_pct));
-                                    ui.monospace(format!("{:.4}", r.specific_ke_m2_s2));
+                    if self.basin_modal_tab == 0 {
+                        ui.label(format!(
+                            "Niño 1+2: {:+.2}°C  |  Niño 3: {:+.2}°C  |  Niño 3.4: {:+.2}°C  |  Niño 4: {:+.2}°C  |  TNI (1+2 − 4): {:+.2}°C",
+                            diag.nino12_sst_anom_c,
+                            diag.nino3_sst_anom_c,
+                            diag.nino34_sst_anom_c,
+                            diag.nino4_sst_anom_c,
+                            diag.trans_nino_index_c
+                        ));
+                        ui.label(format!(
+                            "20°C Thermocline: West Pac {:.1} m vs East Pac {:.1} m (Zonal Tilt {:.1} m)  |  Mean Surface |V|: {:.3} m/s  |  Total EKE: {:.3} m²/s²",
+                            diag.west_pac_thermocline_m,
+                            diag.east_pac_thermocline_m,
+                            diag.thermocline_slope_m,
+                            budget.mean_surface_speed_ms,
+                            budget.total_surface_ke_m2_s2
+                        ));
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.small_button("Export Current Budget CSV").clicked() {
+                                exp_csv = true;
+                            }
+                            if ui.small_button("Export Current Budget JSON").clicked() {
+                                exp_json = true;
+                            }
+                        });
+                        ui.separator();
+                        egui::ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
+                            egui::Grid::new("pelagic_current_budget_grid")
+                                .striped(true)
+                                .spacing([10.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.strong("Current");
+                                    ui.strong("Basin");
+                                    ui.strong("Neutral |V|");
+                                    ui.strong("Active |V|");
+                                    ui.strong("Δ|V|");
+                                    ui.strong("Ratio");
+                                    ui.strong("KE (m²/s²)");
                                     ui.end_row();
-                                }
+                                    for r in &budget.rows {
+                                        ui.label(&r.name);
+                                        ui.small(&r.basin);
+                                        ui.monospace(format!("{:.3}", r.neutral_speed_ms));
+                                        ui.monospace(format!("{:.3}", r.active_speed_ms));
+                                        ui.monospace(format!("{:+.3}", r.speed_delta_ms));
+                                        ui.monospace(format!("{:.1}%", r.speed_ratio_pct));
+                                        ui.monospace(format!("{:.4}", r.specific_ke_m2_s2));
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Drift Duration (days):");
+                            let sl = ui.add(
+                                egui::Slider::new(&mut self.drifter_ensemble_days, 15.0..=180.0)
+                                    .step_by(15.0)
+                                    .suffix(" d"),
+                            );
+                            if sl.changed() {
+                                recompute_drifters = true;
+                            }
+                            if ui.small_button("Export Drifter Ensemble CSV").clicked() {
+                                exp_drifter_csv = true;
+                            }
+                            if ui.small_button("Export Drifter Ensemble JSON").clicked() {
+                                exp_drifter_json = true;
+                            }
+                        });
+                        if let Some((_, _, _, _, ref rep)) = self.drifter_ensemble_cache {
+                            ui.label(format!(
+                                "{:.0}-Day RK4 Ensemble (13 Surface Currents): Mean Neutral Drift {:.1} km vs Active ENSO {:.1} km",
+                                rep.requested_days, rep.mean_neutral_distance_km, rep.mean_active_distance_km
+                            ));
+                            ui.separator();
+                            egui::ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
+                                egui::Grid::new("pelagic_drifter_ensemble_grid")
+                                    .striped(true)
+                                    .spacing([10.0, 4.0])
+                                    .show(ui, |ui| {
+                                        ui.strong("Current");
+                                        ui.strong("Start -> End (lon, lat)");
+                                        ui.strong("Neutral km");
+                                        ui.strong("Active km");
+                                        ui.strong("Δkm");
+                                        ui.strong("Mean |V|");
+                                        ui.strong("ΔSST");
+                                        ui.end_row();
+                                        for r in &rep.rows {
+                                            ui.label(&r.name);
+                                            ui.monospace(format!(
+                                                "({:.1},{:.1})->({:.1},{:.1}){}",
+                                                r.start_lon_deg,
+                                                r.start_lat_deg,
+                                                r.final_lon_deg,
+                                                r.final_lat_deg,
+                                                if r.beached { "*" } else { "" }
+                                            ));
+                                            ui.monospace(format!("{:.0}", r.neutral_distance_km));
+                                            ui.monospace(format!("{:.0}", r.active_distance_km));
+                                            ui.monospace(format!("{:+.0}", r.distance_delta_km));
+                                            ui.monospace(format!("{:.3}", r.active_mean_speed_ms));
+                                            ui.monospace(format!("{:+.2}°C", r.active_delta_sst_c));
+                                            ui.end_row();
+                                        }
+                                    });
                             });
-                    });
+                        }
+                    }
                 });
             if !open {
                 self.show_basin_budget_modal = false;
+            }
+            if recompute_drifters {
+                self.drifter_ensemble_cache = None;
             }
             if exp_csv {
                 self.export_currents_budget_file(true);
             } else if exp_json {
                 self.export_currents_budget_file(false);
+            } else if exp_drifter_csv {
+                self.export_drifter_ensemble_file(true);
+            } else if exp_drifter_json {
+                self.export_drifter_ensemble_file(false);
             }
         }
         if self.show_about_window {
@@ -2760,6 +2864,36 @@ impl PelagicGlobeApp {
             }) {
                 Ok(()) => self.status_note = format!("Exported 14-current ENSO budget JSON -> {path}"),
                 Err(e) => self.status_note = format!("Current budget JSON export failed: {e}"),
+            }
+        }
+    }
+
+    fn export_drifter_ensemble_file(&mut self, as_csv: bool) {
+        let prefix = if self.export_prefix.trim().is_empty() {
+            "pelagic_globe"
+        } else {
+            self.export_prefix.trim()
+        };
+        let rep = compute_lagrangian_ensemble_report(
+            self.state.year,
+            self.state.season_index,
+            self.state.oni_celsius,
+            self.drifter_ensemble_days,
+            6.0,
+        );
+        if as_csv {
+            let path = format!("{prefix}_drifter_ensemble.csv");
+            match std::fs::write(&path, rep.to_csv()) {
+                Ok(()) => self.status_note = format!("Exported RK4 Lagrangian drifter ensemble CSV -> {path}"),
+                Err(e) => self.status_note = format!("Drifter CSV export failed: {e}"),
+            }
+        } else {
+            let path = format!("{prefix}_drifter_ensemble.json");
+            match rep.to_json_pretty().and_then(|j| {
+                std::fs::write(&path, j).map_err(serde_json::Error::io)
+            }) {
+                Ok(()) => self.status_note = format!("Exported RK4 Lagrangian drifter ensemble JSON -> {path}"),
+                Err(e) => self.status_note = format!("Drifter JSON export failed: {e}"),
             }
         }
     }
@@ -2892,6 +3026,24 @@ impl PelagicGlobeApp {
                 subtitle: "Write structured 14-current ENSO modulation and EKE budget JSON".into(),
                 action: PelagicPaletteAction::ExportCurrentsJson,
             },
+            PelagicPaletteEntry {
+                category: "Analysis",
+                title: "Trace 60-Day RK4 Lagrangian Drifter Dispersion Ensemble".into(),
+                subtitle: "Compare Neutral vs. active ENSO surface drift distances & SST along 13 currents".into(),
+                action: PelagicPaletteAction::InspectDrifterEnsemble,
+            },
+            PelagicPaletteEntry {
+                category: "Export",
+                title: "Export RK4 Lagrangian Drifter Ensemble CSV".into(),
+                subtitle: "Write 13-current RK4 Lagrangian transit distances, velocities, and delta-SST CSV".into(),
+                action: PelagicPaletteAction::ExportDrifterCsv,
+            },
+            PelagicPaletteEntry {
+                category: "Export",
+                title: "Export RK4 Lagrangian Drifter Ensemble JSON".into(),
+                subtitle: "Write structured 13-current RK4 Lagrangian dispersion ensemble JSON".into(),
+                action: PelagicPaletteAction::ExportDrifterJson,
+            },
         ];
 
         for preset in ENSO_PRESETS {
@@ -2978,6 +3130,7 @@ impl PelagicGlobeApp {
                 }
             }
             PelagicPaletteAction::InspectBasinBudget => {
+                self.basin_modal_tab = 0;
                 self.show_basin_budget_modal = true;
             }
             PelagicPaletteAction::ExportCurrentsCsv => {
@@ -2985,6 +3138,16 @@ impl PelagicGlobeApp {
             }
             PelagicPaletteAction::ExportCurrentsJson => {
                 self.export_currents_budget_file(false);
+            }
+            PelagicPaletteAction::InspectDrifterEnsemble => {
+                self.basin_modal_tab = 1;
+                self.show_basin_budget_modal = true;
+            }
+            PelagicPaletteAction::ExportDrifterCsv => {
+                self.export_drifter_ensemble_file(true);
+            }
+            PelagicPaletteAction::ExportDrifterJson => {
+                self.export_drifter_ensemble_file(false);
             }
         }
     }
@@ -3126,6 +3289,9 @@ enum PelagicPaletteAction {
     InspectBasinBudget,
     ExportCurrentsCsv,
     ExportCurrentsJson,
+    InspectDrifterEnsemble,
+    ExportDrifterCsv,
+    ExportDrifterJson,
 }
 
 #[derive(Debug, Clone)]
@@ -3542,6 +3708,10 @@ mod tests {
 
         app.apply_palette_action(&PelagicPaletteAction::InspectBasinBudget);
         assert!(app.show_basin_budget_modal);
+        assert_eq!(app.basin_modal_tab, 0);
+        app.apply_palette_action(&PelagicPaletteAction::InspectDrifterEnsemble);
+        assert!(app.show_basin_budget_modal);
+        assert_eq!(app.basin_modal_tab, 1);
         run_app_key(&mut app, &ctx, egui::Key::Escape, egui::Modifiers::NONE);
         assert!(!app.command_palette_open);
         run_app_key(&mut app, &ctx, egui::Key::Escape, egui::Modifiers::NONE);

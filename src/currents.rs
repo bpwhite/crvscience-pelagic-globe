@@ -13,8 +13,12 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://gnu.org>.
 
-//! Global surface & equatorial subsurface ocean circulation catalog and calm RK2 Lagrangian ribbon engine.
+//! Global surface & equatorial subsurface ocean circulation catalog, calm RK2 ribbon engine,
+//! and spherical RK4 Lagrangian drifter trajectory & dispersion analyzer.
 
+use crate::coastlines::WorldLandMask;
+use crate::enso::{climatological_sst_c, spatial_sst_anomaly_historical};
+use crate::spilhaus::lonlat_to_spilhaus_norm;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -482,6 +486,328 @@ impl CurrentEnsoBudget {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LagrangianDrifterReport {
+    pub label: String,
+    pub year: i32,
+    pub season_index: usize,
+    pub oni_celsius: f64,
+    pub start_lon_deg: f64,
+    pub start_lat_deg: f64,
+    pub final_lon_deg: f64,
+    pub final_lat_deg: f64,
+    pub spilhaus_start_uv: [f64; 2],
+    pub spilhaus_end_uv: [f64; 2],
+    pub requested_days: f64,
+    pub elapsed_days: f64,
+    pub beached: bool,
+    pub total_distance_km: f64,
+    pub net_displacement_km: f64,
+    pub tortuosity: f64,
+    pub mean_speed_ms: f64,
+    pub peak_speed_ms: f64,
+    pub sst_start_c: f64,
+    pub sst_final_c: f64,
+    pub delta_sst_c: f64,
+    pub waypoints: Vec<[f64; 2]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LagrangianEnsembleRow {
+    pub id: String,
+    pub name: String,
+    pub basin: String,
+    pub start_lon_deg: f64,
+    pub start_lat_deg: f64,
+    pub final_lon_deg: f64,
+    pub final_lat_deg: f64,
+    pub neutral_distance_km: f64,
+    pub active_distance_km: f64,
+    pub distance_delta_km: f64,
+    pub active_net_displacement_km: f64,
+    pub active_mean_speed_ms: f64,
+    pub active_delta_sst_c: f64,
+    pub elapsed_days: f64,
+    pub beached: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LagrangianEnsembleReport {
+    pub year: i32,
+    pub season_index: usize,
+    pub oni_celsius: f64,
+    pub requested_days: f64,
+    pub dt_hours: f64,
+    pub mean_active_distance_km: f64,
+    pub mean_neutral_distance_km: f64,
+    pub rows: Vec<LagrangianEnsembleRow>,
+}
+
+fn wrap_lon_180(lon: f64) -> f64 {
+    (lon + 180.0).rem_euclid(360.0) - 180.0
+}
+
+/// Great-circle Haversine distance (`km`) on a spherical Earth (`R = 6,371.0 km`).
+pub fn haversine_km(lon1_deg: f64, lat1_deg: f64, lon2_deg: f64, lat2_deg: f64) -> f64 {
+    let r_km = 6_371.0_f64;
+    let p1 = lat1_deg.to_radians();
+    let p2 = lat2_deg.to_radians();
+    let dp = (lat2_deg - lat1_deg).to_radians();
+    let dl = (lon2_deg - lon1_deg).to_radians();
+    let a = (0.5 * dp).sin().powi(2) + p1.cos() * p2.cos() * (0.5 * dl).sin().powi(2);
+    2.0 * r_km * a.clamp(0.0, 1.0).sqrt().asin()
+}
+
+fn spherical_deg_per_sec(lon_deg: f64, lat_deg: f64, oni: f64) -> (f64, f64, f64) {
+    let (u, v) = sample_velocity_ms(lon_deg, lat_deg, oni);
+    let speed = (u * u + v * v).sqrt();
+    let deg_per_m = 180.0 / (std::f64::consts::PI * 6_371_000.0);
+    let cos_lat = lat_deg.to_radians().cos().max(0.15);
+    ((u * deg_per_m) / cos_lat, v * deg_per_m, speed)
+}
+
+fn eval_total_sst_c(lon_deg: f64, lat_deg: f64, year: i32, season_index: usize, oni: f64) -> f64 {
+    climatological_sst_c(lon_deg, lat_deg, season_index)
+        + spatial_sst_anomaly_historical(lon_deg, lat_deg, year, season_index, oni)
+}
+
+/// Integrates a spherical 4th-order Runge-Kutta (`RK4`) Lagrangian surface drifter trajectory
+/// over `days` at step `dt_hours`, halting cleanly upon coastal grounding (`WorldLandMask`).
+#[allow(clippy::too_many_arguments)]
+pub fn trace_lagrangian_drifter(
+    label: &str,
+    start_lon_deg: f64,
+    start_lat_deg: f64,
+    year: i32,
+    season_index: usize,
+    oni_celsius: f64,
+    days: f64,
+    dt_hours: f64,
+    mask: &WorldLandMask,
+) -> LagrangianDrifterReport {
+    let req_days = days.clamp(1.0, 365.0);
+    let dt_h = dt_hours.clamp(0.5, 24.0);
+    let dt_s = dt_h * 3600.0;
+    let total_steps = ((req_days * 24.0) / dt_h).round().max(1.0) as usize;
+    let sample_every = ((24.0 / dt_h).round() as usize).max(1);
+
+    let mut lon = wrap_lon_180(start_lon_deg);
+    let mut lat = start_lat_deg.clamp(-84.0, 84.0);
+    let (su, sv) = lonlat_to_spilhaus_norm(lon, lat);
+    let sst_start = eval_total_sst_c(lon, lat, year, season_index, oni_celsius);
+
+    let mut waypoints = vec![[(lon * 1000.0).round() / 1000.0, (lat * 1000.0).round() / 1000.0]];
+    let mut total_dist_km = 0.0_f64;
+    let mut peak_speed_ms = 0.0_f64;
+    let mut elapsed_steps = 0_usize;
+    let mut beached = mask.is_land(lon, lat);
+
+    if !beached {
+        for step in 1..=total_steps {
+            let (k1_x, k1_y, s1) = spherical_deg_per_sec(lon, lat, oni_celsius);
+            let (k2_x, k2_y, _) = spherical_deg_per_sec(
+                wrap_lon_180(lon + 0.5 * dt_s * k1_x),
+                (lat + 0.5 * dt_s * k1_y).clamp(-84.0, 84.0),
+                oni_celsius,
+            );
+            let (k3_x, k3_y, _) = spherical_deg_per_sec(
+                wrap_lon_180(lon + 0.5 * dt_s * k2_x),
+                (lat + 0.5 * dt_s * k2_y).clamp(-84.0, 84.0),
+                oni_celsius,
+            );
+            let (k4_x, k4_y, _) = spherical_deg_per_sec(
+                wrap_lon_180(lon + dt_s * k3_x),
+                (lat + dt_s * k3_y).clamp(-84.0, 84.0),
+                oni_celsius,
+            );
+
+            let mut next_lon = wrap_lon_180(lon + (dt_s / 6.0) * (k1_x + 2.0 * k2_x + 2.0 * k3_x + k4_x));
+            let mut next_lat = (lat + (dt_s / 6.0) * (k1_y + 2.0 * k2_y + 2.0 * k3_y + k4_y)).clamp(-84.0, 84.0);
+
+            if mask.is_land(next_lon, next_lat) {
+                // Attempt tangential free-slip coastal deflection before grounding
+                if !mask.is_land(next_lon, lat) && (next_lon - lon).abs() > 1e-5 {
+                    next_lat = lat;
+                } else if !mask.is_land(lon, next_lat) && (next_lat - lat).abs() > 1e-5 {
+                    next_lon = lon;
+                } else {
+                    beached = true;
+                    break;
+                }
+            }
+
+            let step_km = haversine_km(lon, lat, next_lon, next_lat);
+            total_dist_km += step_km;
+            if s1 > peak_speed_ms {
+                peak_speed_ms = s1;
+            }
+            lon = next_lon;
+            lat = next_lat;
+            elapsed_steps = step;
+
+            if step % sample_every == 0 || step == total_steps {
+                waypoints.push([(lon * 1000.0).round() / 1000.0, (lat * 1000.0).round() / 1000.0]);
+            }
+        }
+    }
+
+    let elapsed_days = (elapsed_steps as f64 * dt_h) / 24.0;
+    let net_disp_km = haversine_km(start_lon_deg, start_lat_deg, lon, lat);
+    let tortuosity = if net_disp_km > 1.0 {
+        total_dist_km / net_disp_km
+    } else {
+        1.0
+    };
+    let mean_speed_ms = if elapsed_days > 1e-6 {
+        (total_dist_km * 1000.0) / (elapsed_days * 86_400.0)
+    } else {
+        0.0
+    };
+    let (eu, ev) = lonlat_to_spilhaus_norm(lon, lat);
+    let sst_final = eval_total_sst_c(lon, lat, year, season_index, oni_celsius);
+
+    LagrangianDrifterReport {
+        label: label.to_string(),
+        year,
+        season_index,
+        oni_celsius,
+        start_lon_deg: (start_lon_deg * 1000.0).round() / 1000.0,
+        start_lat_deg: (start_lat_deg * 1000.0).round() / 1000.0,
+        final_lon_deg: (lon * 1000.0).round() / 1000.0,
+        final_lat_deg: (lat * 1000.0).round() / 1000.0,
+        spilhaus_start_uv: [(su * 100000.0).round() / 100000.0, (sv * 100000.0).round() / 100000.0],
+        spilhaus_end_uv: [(eu * 100000.0).round() / 100000.0, (ev * 100000.0).round() / 100000.0],
+        requested_days: req_days,
+        elapsed_days: (elapsed_days * 100.0).round() / 100.0,
+        beached,
+        total_distance_km: (total_dist_km * 10.0).round() / 10.0,
+        net_displacement_km: (net_disp_km * 10.0).round() / 10.0,
+        tortuosity: (tortuosity * 1000.0).round() / 1000.0,
+        mean_speed_ms: (mean_speed_ms * 1000.0).round() / 1000.0,
+        peak_speed_ms: (peak_speed_ms * 1000.0).round() / 1000.0,
+        sst_start_c: (sst_start * 100.0).round() / 100.0,
+        sst_final_c: (sst_final * 100.0).round() / 100.0,
+        delta_sst_c: ((sst_final - sst_start) * 100.0).round() / 100.0,
+        waypoints,
+    }
+}
+
+/// Evaluates 60-day (or user-configured) RK4 Lagrangian surface drift ensembles across all
+/// 13 surface `MAJOR_CURRENTS`, comparing Neutral (`ONI = 0.0`) vs. active ENSO transport.
+pub fn compute_lagrangian_ensemble_report(
+    year: i32,
+    season_index: usize,
+    oni_celsius: f64,
+    days: f64,
+    dt_hours: f64,
+) -> LagrangianEnsembleReport {
+    let mask = WorldLandMask::build();
+    let req_days = days.clamp(1.0, 365.0);
+    let dt_h = dt_hours.clamp(0.5, 24.0);
+    let mut rows = Vec::new();
+    let mut sum_active = 0.0_f64;
+    let mut sum_neutral = 0.0_f64;
+
+    for cur in MAJOR_CURRENTS {
+        if cur.regime == ThermalRegime::SubsurfaceEquatorial {
+            continue;
+        }
+        let is_open_ocean = |x: f64, y: f64| -> bool {
+            !mask.is_land(x, y)
+                && !mask.is_land(x + 1.0, y)
+                && !mask.is_land(x - 1.0, y)
+                && !mask.is_land(x, y + 1.0)
+                && !mask.is_land(x, y - 1.0)
+        };
+        let (seed_lon, seed_lat) = if is_open_ocean(cur.focus_lon_deg, cur.focus_lat_deg) {
+            (cur.focus_lon_deg, cur.focus_lat_deg)
+        } else if let Some(wp) = cur.waypoints.iter().copied().find(|&(wx, wy)| is_open_ocean(wx, wy)) {
+            wp
+        } else if !mask.is_land(cur.focus_lon_deg, cur.focus_lat_deg) {
+            (cur.focus_lon_deg, cur.focus_lat_deg)
+        } else {
+            cur.waypoints
+                .iter()
+                .copied()
+                .find(|&(wx, wy)| !mask.is_land(wx, wy))
+                .unwrap_or((cur.focus_lon_deg, cur.focus_lat_deg))
+        };
+
+        let neutral = trace_lagrangian_drifter(
+            cur.id, seed_lon, seed_lat, year, season_index, 0.0, req_days, dt_h, &mask,
+        );
+        let active = trace_lagrangian_drifter(
+            cur.id, seed_lon, seed_lat, year, season_index, oni_celsius, req_days, dt_h, &mask,
+        );
+        sum_active += active.total_distance_km;
+        sum_neutral += neutral.total_distance_km;
+        rows.push(LagrangianEnsembleRow {
+            id: cur.id.to_string(),
+            name: cur.name.to_string(),
+            basin: cur.basin.to_string(),
+            start_lon_deg: active.start_lon_deg,
+            start_lat_deg: active.start_lat_deg,
+            final_lon_deg: active.final_lon_deg,
+            final_lat_deg: active.final_lat_deg,
+            neutral_distance_km: neutral.total_distance_km,
+            active_distance_km: active.total_distance_km,
+            distance_delta_km: ((active.total_distance_km - neutral.total_distance_km) * 10.0)
+                .round()
+                / 10.0,
+            active_net_displacement_km: active.net_displacement_km,
+            active_mean_speed_ms: active.mean_speed_ms,
+            active_delta_sst_c: active.delta_sst_c,
+            elapsed_days: active.elapsed_days,
+            beached: active.beached,
+        });
+    }
+
+    let denom = rows.len().max(1) as f64;
+    LagrangianEnsembleReport {
+        year,
+        season_index,
+        oni_celsius,
+        requested_days: req_days,
+        dt_hours: dt_h,
+        mean_active_distance_km: ((sum_active / denom) * 10.0).round() / 10.0,
+        mean_neutral_distance_km: ((sum_neutral / denom) * 10.0).round() / 10.0,
+        rows,
+    }
+}
+
+impl LagrangianEnsembleReport {
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "id,name,basin,start_lon_deg,start_lat_deg,final_lon_deg,final_lat_deg,neutral_distance_km,active_distance_km,distance_delta_km,active_net_displacement_km,active_mean_speed_ms,active_delta_sst_c,elapsed_days,beached\n",
+        );
+        for r in &self.rows {
+            out.push_str(&format!(
+                "{},\"{}\",\"{}\",{:.3},{:.3},{:.3},{:.3},{:.1},{:.1},{:+.1},{:.1},{:.3},{:+.2},{:.2},{}\n",
+                r.id,
+                r.name.replace('"', "\"\""),
+                r.basin.replace('"', "\"\""),
+                r.start_lon_deg,
+                r.start_lat_deg,
+                r.final_lon_deg,
+                r.final_lat_deg,
+                r.neutral_distance_km,
+                r.active_distance_km,
+                r.distance_delta_km,
+                r.active_net_displacement_km,
+                r.active_mean_speed_ms,
+                r.active_delta_sst_c,
+                r.elapsed_days,
+                r.beached
+            ));
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,5 +860,45 @@ mod tests {
         let parsed: CurrentEnsoBudget =
             serde_json::from_str(&json).expect("deserialize current budget");
         assert_eq!(parsed.rows.len(), 14);
+    }
+
+    #[test]
+    fn lagrangian_rk4_drifter_advects_nino34_westward_in_la_nina_and_eastward_in_super_el_nino() {
+        let mask = WorldLandMask::build();
+        let ln = trace_lagrangian_drifter("nino34_ln", -145.0, -2.5, 1973, 11, -2.0, 30.0, 6.0, &mask);
+        let en = trace_lagrangian_drifter("nino34_en", -145.0, -2.5, 1997, 11, 2.4, 30.0, 6.0, &mask);
+        assert!(!ln.beached);
+        assert!(!en.beached);
+        assert!(ln.total_distance_km > 800.0);
+        assert!(ln.final_lon_deg < -145.0, "La Nina SEC should carry drifter west (got {})", ln.final_lon_deg);
+        assert!(en.final_lon_deg > ln.final_lon_deg + 10.0, "Super El Nino should shift drifter east relative to La Nina");
+    }
+
+    #[test]
+    fn lagrangian_ensemble_covers_13_surface_currents_and_exports_csv_json() {
+        let rep = compute_lagrangian_ensemble_report(2015, 11, 2.6, 45.0, 6.0);
+        assert_eq!(rep.rows.len(), 13);
+        assert!(rep.mean_active_distance_km > 500.0);
+        for r in &rep.rows {
+            assert!(
+                r.neutral_distance_km > 50.0 && r.active_distance_km > 5.0 && r.elapsed_days > 1.0,
+                "Expected {} ({}, {}) to advect cleanly (neutral={:.1} km, active={:.1} km, days={:.1}, beached={})",
+                r.id,
+                r.start_lon_deg,
+                r.start_lat_deg,
+                r.neutral_distance_km,
+                r.active_distance_km,
+                r.elapsed_days,
+                r.beached
+            );
+        }
+
+        let csv = rep.to_csv();
+        assert!(csv.starts_with("id,name,basin,start_lon_deg,"));
+        assert_eq!(csv.lines().count(), 14);
+        let json = rep.to_json_pretty().expect("serialize lagrangian ensemble");
+        let parsed: LagrangianEnsembleReport =
+            serde_json::from_str(&json).expect("deserialize lagrangian ensemble");
+        assert_eq!(parsed.rows.len(), 13);
     }
 }

@@ -21,7 +21,11 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use pelagic_globe::app::{render_headless_screenshot, PelagicGlobeApp};
-use pelagic_globe::currents::{compute_current_enso_budget, MAJOR_CURRENTS};
+use pelagic_globe::coastlines::WorldLandMask;
+use pelagic_globe::currents::{
+    compute_current_enso_budget, compute_lagrangian_ensemble_report, trace_lagrangian_drifter,
+    MAJOR_CURRENTS,
+};
 use pelagic_globe::enso::{
     build_enso_comparative_digest, compute_enso_basin_diagnostic,
     equatorial_20c_isotherm_depth_historical_m, export_oni_csv, EnsoPhase, ENSO_PRESETS, SEASONS,
@@ -89,6 +93,22 @@ struct Cli {
     /// Export Niño 1+2/3/3.4/4, Trans-Niño Index (TNI) & thermocline slope JSON and exit
     #[arg(long)]
     dump_basin_diagnostic_json: Option<PathBuf>,
+
+    /// Trace a spherical RK4 Lagrangian surface drifter from `lon,lat` and print JSON summary
+    #[arg(long, allow_hyphen_values = true)]
+    trace_drifter: Option<String>,
+
+    /// Drift integration duration in days for --trace-drifter / --dump-drifter-* (default: 60.0)
+    #[arg(long, default_value_t = 60.0)]
+    drift_days: f64,
+
+    /// Export 13-surface-current RK4 Lagrangian ENSO dispersion ensemble to CSV and exit
+    #[arg(long)]
+    dump_drifter_csv: Option<PathBuf>,
+
+    /// Export 13-surface-current RK4 Lagrangian ENSO dispersion ensemble to JSON and exit
+    #[arg(long)]
+    dump_drifter_json: Option<PathBuf>,
 
     /// Export a standalone conformal Spilhaus World Ocean SVG layer for the active ONI state
     #[arg(long)]
@@ -246,6 +266,84 @@ fn main() -> eframe::Result<()> {
             }
         }
         println!("Wrote Niño 1+2/3/3.4/4 & TNI diagnostic JSON to {}", path.display());
+        return Ok(());
+    }
+
+    if let Some(coord) = &cli.trace_drifter {
+        let parts: Vec<&str> = coord.split(',').collect();
+        if parts.len() != 2 {
+            eprintln!("Invalid --trace-drifter '{coord}' (expected lon,lat)");
+            std::process::exit(1);
+        }
+        let lon: f64 = parts[0].trim().parse().unwrap_or(0.0);
+        let lat: f64 = parts[1].trim().parse().unwrap_or(0.0);
+        let mask = WorldLandMask::build();
+        let rep = trace_lagrangian_drifter(
+            "cli_drifter",
+            lon,
+            lat,
+            snapshot.year,
+            snapshot.season_index,
+            snapshot.oni_celsius,
+            cli.drift_days,
+            6.0,
+            &mask,
+        );
+        match serde_json::to_string_pretty(&rep) {
+            Ok(json) => println!("{json}"),
+            Err(err) => {
+                eprintln!("Failed to serialize drifter report: {err}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(path) = &cli.dump_drifter_csv {
+        let rep = compute_lagrangian_ensemble_report(
+            snapshot.year,
+            snapshot.season_index,
+            snapshot.oni_celsius,
+            cli.drift_days,
+            6.0,
+        );
+        if let Err(err) = fs::write(path, rep.to_csv()) {
+            eprintln!("Failed to write drifter ensemble CSV {}: {err}", path.display());
+            std::process::exit(1);
+        }
+        println!(
+            "Wrote {}-day Lagrangian drifter ensemble CSV to {}",
+            rep.requested_days,
+            path.display()
+        );
+        return Ok(());
+    }
+
+    if let Some(path) = &cli.dump_drifter_json {
+        let rep = compute_lagrangian_ensemble_report(
+            snapshot.year,
+            snapshot.season_index,
+            snapshot.oni_celsius,
+            cli.drift_days,
+            6.0,
+        );
+        match rep.to_json_pretty() {
+            Ok(json) => {
+                if let Err(err) = fs::write(path, json) {
+                    eprintln!("Failed to write drifter ensemble JSON {}: {err}", path.display());
+                    std::process::exit(1);
+                }
+            }
+            Err(err) => {
+                eprintln!("Failed to serialize drifter ensemble JSON: {err}");
+                std::process::exit(1);
+            }
+        }
+        println!(
+            "Wrote {}-day Lagrangian drifter ensemble JSON to {}",
+            rep.requested_days,
+            path.display()
+        );
         return Ok(());
     }
 
@@ -415,5 +513,26 @@ mod tests {
             parsed.dump_basin_diagnostic_json,
             Some(PathBuf::from("exports/basin.json"))
         );
+    }
+
+    #[test]
+    fn cli_parses_lagrangian_drifter_flags() {
+        let parsed = Cli::try_parse_from([
+            "pelagic-globe",
+            "--episode",
+            "super-1997",
+            "--trace-drifter=-145.0,-2.5",
+            "--drift-days",
+            "45",
+            "--dump-drifter-csv",
+            "exports/drifters.csv",
+            "--dump-drifter-json",
+            "exports/drifters.json",
+        ])
+        .expect("clap parses drifter flags");
+        assert_eq!(parsed.trace_drifter.as_deref(), Some("-145.0,-2.5"));
+        assert!((parsed.drift_days - 45.0).abs() < 1e-6);
+        assert_eq!(parsed.dump_drifter_csv, Some(PathBuf::from("exports/drifters.csv")));
+        assert_eq!(parsed.dump_drifter_json, Some(PathBuf::from("exports/drifters.json")));
     }
 }

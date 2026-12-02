@@ -56,6 +56,10 @@ All keyboard shortcuts are guarded by `!ctx.wants_keyboard_input()` so typing in
 | `--dump-currents-csv <path>` | — | Export 14-current ENSO velocity modulation (`Δ\|V\|`) & specific kinetic energy (`0.5\|V\|²`) budget as CSV |
 | `--dump-currents-json <path>` | — | Export 14-current ENSO velocity modulation & specific kinetic energy budget as JSON |
 | `--dump-basin-diagnostic-json <path>` | — | Export Niño 1+2/3/3.4/4, Trans-Niño Index (`TNI`), and zonal `20°C` thermocline tilt JSON |
+| `--trace-drifter <lon,lat>` | — | Trace a spherical RK4 Lagrangian surface drifter trajectory with coastal masking and print JSON summary |
+| `--drift-days <days>` | `60.0` | Drift integration duration in days for `--trace-drifter` and `--dump-drifter-*` |
+| `--dump-drifter-csv <path>` | — | Export 13-surface-current RK4 Lagrangian ENSO dispersion ensemble as CSV |
+| `--dump-drifter-json <path>` | — | Export 13-surface-current RK4 Lagrangian ENSO dispersion ensemble as JSON |
 | `--export-spilhaus-svg <path>` | — | Export Jacobian-rotated Spilhaus World Ocean SVG (`ESRI:54099`) and exit |
 | `--fetch-erddap <date\|last>` | — | Fetch live NOAA OISST v2.1 + NESDIS currents for `YYYY-MM-DD` or `last` |
 | `--erddap-stride <2..16>` | `8` | Subsampling stride on `0.25°` ERDDAP grids (`4` = `1.0°`, `8` = `2.0°`) |
@@ -83,7 +87,7 @@ cargo run --release -- --headless-screenshot validation/headless_screenshot.png 
 
 ## Validation & Quality Metrics
 
-- **Automated Tests (`cargo test --release`)**: `31/31` passing (`27` library unit tests + `4` CLI parser tests; `0` failed, `0` ignored), covering Spilhaus origin/seam/round-trip accuracy, Jacobian velocity vector rotation & unclamped `3×3` mosaic continuity, historical ENSO flavor spatial separation & Niño 1+2/3/3.4/4 / Trans-Niño Index (`TNI`) / thermocline comparative digest CSV/JSON export, 14-current ENSO velocity modulation & EKE budget CSV/JSON export, tropical Pacific `20°C` thermocline masking & `neutral-1990` preset consistency, Cromwell EUC surface exclusion (`u < -0.35 m/s` at `(-150°, -3°)`), `Ctrl+K` fuzzy command palette with `ArrowUp`/`ArrowDown` navigation, ERDDAP `0–360°` & CSV `u,v` raster ingestion (`has_velocity == true`), WGSL shader layer dispatch, and SQLite WAL bookmark CRUD.
+- **Automated Tests (`cargo test --release`)**: `34/34` passing (`29` library unit tests + `5` CLI parser tests; `0` failed, `0` ignored), covering Spilhaus origin/seam/round-trip accuracy, Jacobian velocity vector rotation & unclamped `3×3` mosaic continuity, historical ENSO flavor spatial separation & Niño 1+2/3/3.4/4 / Trans-Niño Index (`TNI`) / thermocline comparative digest CSV/JSON export, 14-current ENSO velocity modulation & EKE budget CSV/JSON export, spherical RK4 Lagrangian drifter trajectory & 13-current ENSO dispersion ensemble CSV/JSON export, tropical Pacific `20°C` thermocline masking & `neutral-1990` preset consistency, Cromwell EUC surface exclusion (`u < -0.35 m/s` at `(-150°, -3°)`), `Ctrl+K` fuzzy command palette with `ArrowUp`/`ArrowDown` navigation, ERDDAP `0–360°` & CSV `u,v` raster ingestion (`has_velocity == true`), WGSL shader layer dispatch, and SQLite WAL bookmark CRUD.
 - **Validation Artifacts**: See [validation/pelagic_globe_validation_summary.json](validation/pelagic_globe_validation_summary.json), `1600×1000` headless renders in `validation/`, companion preprint [`Preprints/`](Preprints/README.md) (`APP-PREPRINT-22`, Zenodo Concept DOI [`10.5281/zenodo.24442089`](https://doi.org/10.5281/zenodo.24442089)), and [`CITATION.cff`](CITATION.cff).
 
 ## License & Attribution
