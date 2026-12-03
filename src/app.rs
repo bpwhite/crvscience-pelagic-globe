@@ -34,6 +34,7 @@ use crate::enso::{
 use crate::raster::{
     erddap_oisst_supported, fetch_live_noaa_erddap, FieldSource, SatelliteRasterGrid,
 };
+use crate::spectral::{compute_enso_climatology_report, EnsoClimatologyReport};
 use crate::spilhaus::{
     lonlat_to_spilhaus_norm, sample_boundary_seam, spilhaus_norm_to_lonlat,
     spilhaus_norm_to_lonlat_unclamped,
@@ -263,6 +264,7 @@ pub struct PelagicGlobeApp {
     pub basin_modal_tab: usize,
     pub drifter_ensemble_days: f64,
     pub drifter_ensemble_cache: Option<(i32, usize, i32, i32, LagrangianEnsembleReport)>,
+    pub enso_climatology_cache: Option<EnsoClimatologyReport>,
     pub command_palette_open: bool,
     command_palette_just_opened: bool,
     command_palette_query: String,
@@ -388,6 +390,7 @@ impl PelagicGlobeApp {
             basin_modal_tab: 0,
             drifter_ensemble_days: 60.0,
             drifter_ensemble_cache: None,
+            enso_climatology_cache: None,
             command_palette_open: false,
             command_palette_just_opened: false,
             command_palette_query: String::new(),
@@ -2613,7 +2616,12 @@ impl PelagicGlobeApp {
             let mut exp_json = false;
             let mut exp_drifter_csv = false;
             let mut exp_drifter_json = false;
+            let mut exp_clim_csv = false;
+            let mut exp_clim_json = false;
             let mut recompute_drifters = false;
+            if self.basin_modal_tab == 2 && self.enso_climatology_cache.is_none() {
+                self.enso_climatology_cache = Some(compute_enso_climatology_report());
+            }
             let oni_key = (self.state.oni_celsius * 100.0).round() as i32;
             let days_key = (self.drifter_ensemble_days * 10.0).round() as i32;
             if self.basin_modal_tab == 1 {
@@ -2646,6 +2654,7 @@ impl PelagicGlobeApp {
                     ui.horizontal(|ui| {
                         ui.selectable_value(&mut self.basin_modal_tab, 0, "Niño Boxes & 14-Current Budget");
                         ui.selectable_value(&mut self.basin_modal_tab, 1, "RK4 Lagrangian Drifter Ensemble");
+                        ui.selectable_value(&mut self.basin_modal_tab, 2, "1950–2026 ENSO Spectrum & Episodes");
                     });
                     ui.separator();
                     ui.label(
@@ -2706,7 +2715,7 @@ impl PelagicGlobeApp {
                                     }
                                 });
                         });
-                    } else {
+                    } else if self.basin_modal_tab == 1 {
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Drift Duration (days):");
                             let sl = ui.add(
@@ -2763,6 +2772,70 @@ impl PelagicGlobeApp {
                                     });
                             });
                         }
+                    } else if let Some(ref clim) = self.enso_climatology_cache {
+                        ui.label(format!(
+                            "1950–2026 NOAA CPC ONI ({} seasons, {:.1} yr): Mean {:+.3}°C, SD {:.3}°C, Skewness {:+.3}, AR(1) ρ₁ = {:.3}",
+                            clim.total_seasons,
+                            clim.span_years,
+                            clim.mean_oni_c,
+                            clim.std_dev_oni_c,
+                            clim.skewness,
+                            clim.lag1_autocorrelation
+                        ));
+                        ui.label(format!(
+                            "Spectral Peak: T* = {:.2} yr ({:.2}× AR1 red noise) | 2–7 yr ENSO Band: {:.1}% power | El Niño: {} ({} multi-yr, mean {:.1} seas) | La Niña: {} ({} multi-yr, mean {:.1} seas)",
+                            clim.dominant_period_years,
+                            clim.dominant_red_noise_ratio,
+                            clim.enso_2_to_7yr_power_share_pct,
+                            clim.el_nino_episode_count,
+                            clim.multi_year_el_nino_count,
+                            clim.mean_el_nino_duration_seasons,
+                            clim.la_nina_episode_count,
+                            clim.multi_year_la_nina_count,
+                            clim.mean_la_nina_duration_seasons
+                        ));
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.small_button("Export Episode Catalog CSV").clicked() {
+                                exp_clim_csv = true;
+                            }
+                            if ui.small_button("Export Spectral Climatology JSON").clicked() {
+                                exp_clim_json = true;
+                            }
+                        });
+                        ui.separator();
+                        egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
+                            egui::Grid::new("pelagic_enso_episodes_grid")
+                                .striped(true)
+                                .spacing([10.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.strong("#");
+                                    ui.strong("Polarity");
+                                    ui.strong("Tier");
+                                    ui.strong("Start");
+                                    ui.strong("Peak");
+                                    ui.strong("End");
+                                    ui.strong("Dur");
+                                    ui.strong("Peak ONI");
+                                    ui.strong("Sum ONI");
+                                    ui.end_row();
+                                    for ep in clim.episodes.iter().rev() {
+                                        ui.monospace(format!("{}", ep.episode_index));
+                                        ui.label(ep.polarity.label());
+                                        ui.small(&ep.intensity_tier);
+                                        ui.monospace(&ep.start_label);
+                                        ui.monospace(&ep.peak_label);
+                                        ui.monospace(&ep.end_label);
+                                        ui.monospace(format!(
+                                            "{}{}",
+                                            ep.duration_seasons,
+                                            if ep.is_multi_year { " (MY)" } else { "" }
+                                        ));
+                                        ui.monospace(format!("{:+.1}°C", ep.peak_oni_c));
+                                        ui.monospace(format!("{:+.1}", ep.integrated_oni_c_seasons));
+                                        ui.end_row();
+                                    }
+                                });
+                        });
                     }
                 });
             if !open {
@@ -2779,6 +2852,10 @@ impl PelagicGlobeApp {
                 self.export_drifter_ensemble_file(true);
             } else if exp_drifter_json {
                 self.export_drifter_ensemble_file(false);
+            } else if exp_clim_csv {
+                self.export_enso_climatology_file(true);
+            } else if exp_clim_json {
+                self.export_enso_climatology_file(false);
             }
         }
         if self.show_about_window {
@@ -2894,6 +2971,43 @@ impl PelagicGlobeApp {
             }) {
                 Ok(()) => self.status_note = format!("Exported RK4 Lagrangian drifter ensemble JSON -> {path}"),
                 Err(e) => self.status_note = format!("Drifter JSON export failed: {e}"),
+            }
+        }
+    }
+
+    fn export_enso_climatology_file(&mut self, episodes_csv: bool) {
+        let prefix = if self.export_prefix.trim().is_empty() {
+            "pelagic_globe"
+        } else {
+            self.export_prefix.trim()
+        };
+        let rep = self
+            .enso_climatology_cache
+            .get_or_insert_with(compute_enso_climatology_report)
+            .clone();
+        if episodes_csv {
+            let path = format!("{prefix}_enso_episodes.csv");
+            match std::fs::write(&path, rep.episodes_to_csv()) {
+                Ok(()) => {
+                    self.status_note = format!(
+                        "Exported 1950–2026 ENSO episode catalog CSV ({} events) -> {path}",
+                        rep.episodes.len()
+                    );
+                }
+                Err(e) => self.status_note = format!("ENSO episodes CSV export failed: {e}"),
+            }
+        } else {
+            let path = format!("{prefix}_enso_climatology.json");
+            match rep.to_json_pretty().and_then(|j| {
+                std::fs::write(&path, j).map_err(serde_json::Error::io)
+            }) {
+                Ok(()) => {
+                    self.status_note = format!(
+                        "Exported 1950–2026 ENSO spectral climatology JSON (T*={:.2} yr) -> {path}",
+                        rep.dominant_period_years
+                    );
+                }
+                Err(e) => self.status_note = format!("ENSO climatology JSON export failed: {e}"),
             }
         }
     }
@@ -3044,6 +3158,24 @@ impl PelagicGlobeApp {
                 subtitle: "Write structured 13-current RK4 Lagrangian dispersion ensemble JSON".into(),
                 action: PelagicPaletteAction::ExportDrifterJson,
             },
+            PelagicPaletteEntry {
+                category: "Analysis",
+                title: "Inspect 1950–2026 ENSO Spectral Periodogram & Episode Catalog".into(),
+                subtitle: "Analyze 2–7 yr ENSO spectral band, AR(1) red-noise ratio, skewness & multi-year events".into(),
+                action: PelagicPaletteAction::InspectEnsoClimatology,
+            },
+            PelagicPaletteEntry {
+                category: "Export",
+                title: "Export 1950–2026 ENSO Episode Catalog CSV".into(),
+                subtitle: "Write all NOAA CPC El Niño / La Niña episodes (≥5 seasons) to CSV".into(),
+                action: PelagicPaletteAction::ExportEnsoEpisodesCsv,
+            },
+            PelagicPaletteEntry {
+                category: "Export",
+                title: "Export 1950–2026 ENSO Spectral Climatology JSON".into(),
+                subtitle: "Write Hann-windowed periodogram, AR(1) spectrum, return periods & episode catalog JSON".into(),
+                action: PelagicPaletteAction::ExportEnsoClimatologyJson,
+            },
         ];
 
         for preset in ENSO_PRESETS {
@@ -3148,6 +3280,16 @@ impl PelagicGlobeApp {
             }
             PelagicPaletteAction::ExportDrifterJson => {
                 self.export_drifter_ensemble_file(false);
+            }
+            PelagicPaletteAction::InspectEnsoClimatology => {
+                self.basin_modal_tab = 2;
+                self.show_basin_budget_modal = true;
+            }
+            PelagicPaletteAction::ExportEnsoEpisodesCsv => {
+                self.export_enso_climatology_file(true);
+            }
+            PelagicPaletteAction::ExportEnsoClimatologyJson => {
+                self.export_enso_climatology_file(false);
             }
         }
     }
@@ -3292,6 +3434,9 @@ enum PelagicPaletteAction {
     InspectDrifterEnsemble,
     ExportDrifterCsv,
     ExportDrifterJson,
+    InspectEnsoClimatology,
+    ExportEnsoEpisodesCsv,
+    ExportEnsoClimatologyJson,
 }
 
 #[derive(Debug, Clone)]

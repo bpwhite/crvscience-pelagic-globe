@@ -35,6 +35,7 @@ use pelagic_globe::icon::app_egui_icon;
 use pelagic_globe::raster::{
     fetch_live_noaa_erddap, load_raster_from_path, FieldSource, SatelliteRasterGrid,
 };
+use pelagic_globe::spectral::compute_enso_climatology_report;
 use pelagic_globe::spilhaus::{
     lonlat_to_spilhaus_norm, sample_boundary_seam, spilhaus_norm_to_lonlat, SPILHAUS_LAT0_DEG,
     SPILHAUS_LON0_DEG,
@@ -109,6 +110,14 @@ struct Cli {
     /// Export 13-surface-current RK4 Lagrangian ENSO dispersion ensemble to JSON and exit
     #[arg(long)]
     dump_drifter_json: Option<PathBuf>,
+
+    /// Export 1950–2026 NOAA CPC ONI spectral periodogram, AR(1) red-noise ratio & climatology JSON and exit
+    #[arg(long)]
+    dump_enso_climatology_json: Option<PathBuf>,
+
+    /// Export 1950–2026 NOAA CPC official El Niño / La Niña episode catalog CSV and exit
+    #[arg(long)]
+    dump_enso_episodes_csv: Option<PathBuf>,
 
     /// Export a standalone conformal Spilhaus World Ocean SVG layer for the active ONI state
     #[arg(long)]
@@ -347,6 +356,43 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    if let Some(path) = &cli.dump_enso_climatology_json {
+        let rep = compute_enso_climatology_report();
+        match rep.to_json_pretty() {
+            Ok(json) => {
+                if let Err(err) = fs::write(path, json) {
+                    eprintln!("Failed to write ENSO climatology JSON {}: {err}", path.display());
+                    std::process::exit(1);
+                }
+            }
+            Err(err) => {
+                eprintln!("Failed to serialize ENSO climatology JSON: {err}");
+                std::process::exit(1);
+            }
+        }
+        println!(
+            "Wrote 1950-2026 ENSO spectral climatology JSON (T_peak={:.2} yr, {} episodes) to {}",
+            rep.dominant_period_years,
+            rep.episodes.len(),
+            path.display()
+        );
+        return Ok(());
+    }
+
+    if let Some(path) = &cli.dump_enso_episodes_csv {
+        let rep = compute_enso_climatology_report();
+        if let Err(err) = fs::write(path, rep.episodes_to_csv()) {
+            eprintln!("Failed to write ENSO episodes CSV {}: {err}", path.display());
+            std::process::exit(1);
+        }
+        println!(
+            "Wrote 1950-2026 NOAA CPC ENSO episode catalog CSV ({} episodes) to {}",
+            rep.episodes.len(),
+            path.display()
+        );
+        return Ok(());
+    }
+
     if let Some(path) = &cli.export_spilhaus_svg {
         if let Err(err) = fs::write(
             path,
@@ -534,5 +580,25 @@ mod tests {
         assert!((parsed.drift_days - 45.0).abs() < 1e-6);
         assert_eq!(parsed.dump_drifter_csv, Some(PathBuf::from("exports/drifters.csv")));
         assert_eq!(parsed.dump_drifter_json, Some(PathBuf::from("exports/drifters.json")));
+    }
+
+    #[test]
+    fn cli_parses_enso_climatology_and_episode_flags() {
+        let parsed = Cli::try_parse_from([
+            "pelagic-globe",
+            "--dump-enso-climatology-json",
+            "exports/enso_clim.json",
+            "--dump-enso-episodes-csv",
+            "exports/enso_episodes.csv",
+        ])
+        .expect("clap parses enso climatology flags");
+        assert_eq!(
+            parsed.dump_enso_climatology_json,
+            Some(PathBuf::from("exports/enso_clim.json"))
+        );
+        assert_eq!(
+            parsed.dump_enso_episodes_csv,
+            Some(PathBuf::from("exports/enso_episodes.csv"))
+        );
     }
 }
