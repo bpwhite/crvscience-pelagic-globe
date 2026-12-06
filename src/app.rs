@@ -34,6 +34,7 @@ use crate::enso::{
 use crate::raster::{
     erddap_oisst_supported, fetch_live_noaa_erddap, FieldSource, SatelliteRasterGrid,
 };
+use crate::kinematics::{compute_surface_kinematics_report, SurfaceKinematicsReport};
 use crate::spectral::{compute_enso_climatology_report, EnsoClimatologyReport};
 use crate::spilhaus::{
     lonlat_to_spilhaus_norm, sample_boundary_seam, spilhaus_norm_to_lonlat,
@@ -265,6 +266,7 @@ pub struct PelagicGlobeApp {
     pub drifter_ensemble_days: f64,
     pub drifter_ensemble_cache: Option<(i32, usize, i32, i32, LagrangianEnsembleReport)>,
     pub enso_climatology_cache: Option<EnsoClimatologyReport>,
+    pub kinematics_cache: Option<(i32, SurfaceKinematicsReport)>,
     pub command_palette_open: bool,
     command_palette_just_opened: bool,
     command_palette_query: String,
@@ -391,6 +393,7 @@ impl PelagicGlobeApp {
             drifter_ensemble_days: 60.0,
             drifter_ensemble_cache: None,
             enso_climatology_cache: None,
+            kinematics_cache: None,
             command_palette_open: false,
             command_palette_just_opened: false,
             command_palette_query: String::new(),
@@ -2618,11 +2621,19 @@ impl PelagicGlobeApp {
             let mut exp_drifter_json = false;
             let mut exp_clim_csv = false;
             let mut exp_clim_json = false;
+            let mut exp_kin_csv = false;
+            let mut exp_kin_json = false;
             let mut recompute_drifters = false;
             if self.basin_modal_tab == 2 && self.enso_climatology_cache.is_none() {
                 self.enso_climatology_cache = Some(compute_enso_climatology_report());
             }
             let oni_key = (self.state.oni_celsius * 100.0).round() as i32;
+            if self.basin_modal_tab == 3
+                && self.kinematics_cache.as_ref().map_or(true, |c| c.0 != oni_key)
+            {
+                self.kinematics_cache =
+                    Some((oni_key, compute_surface_kinematics_report(self.state.oni_celsius)));
+            }
             let days_key = (self.drifter_ensemble_days * 10.0).round() as i32;
             if self.basin_modal_tab == 1 {
                 let needs_refresh = self.drifter_ensemble_cache.as_ref().map_or(true, |c| {
@@ -2655,6 +2666,7 @@ impl PelagicGlobeApp {
                         ui.selectable_value(&mut self.basin_modal_tab, 0, "Niño Boxes & 14-Current Budget");
                         ui.selectable_value(&mut self.basin_modal_tab, 1, "RK4 Lagrangian Drifter Ensemble");
                         ui.selectable_value(&mut self.basin_modal_tab, 2, "1950–2026 ENSO Spectrum & Episodes");
+                        ui.selectable_value(&mut self.basin_modal_tab, 3, "Surface Kinematics & Okubo-Weiss");
                     });
                     ui.separator();
                     ui.label(
@@ -2772,7 +2784,8 @@ impl PelagicGlobeApp {
                                     });
                             });
                         }
-                    } else if let Some(ref clim) = self.enso_climatology_cache {
+                    } else if self.basin_modal_tab == 2 {
+                        if let Some(ref clim) = self.enso_climatology_cache {
                         ui.label(format!(
                             "1950–2026 NOAA CPC ONI ({} seasons, {:.1} yr): Mean {:+.3}°C, SD {:.3}°C, Skewness {:+.3}, AR(1) ρ₁ = {:.3}",
                             clim.total_seasons,
@@ -2836,6 +2849,63 @@ impl PelagicGlobeApp {
                                     }
                                 });
                         });
+                        }
+                    } else if let Some((_, ref kin)) = self.kinematics_cache {
+                        ui.label(format!(
+                            "13 Surface Currents (ONI {:+.1}°C): Vorticity-Dominated = {} | Strain-Dominated = {} | Mean Enstrophy = {:.2e} s⁻² | Max |ζ| = {:.2e} s⁻¹",
+                            kin.oni_celsius,
+                            kin.vorticity_dominated_count,
+                            kin.strain_dominated_count,
+                            kin.mean_enstrophy_s2,
+                            kin.max_abs_vorticity_s
+                        ));
+                        ui.label(format!(
+                            "Eq. Pacific Cold-Tongue Mean ∇·u: Active {:+.2e} s⁻¹ ({:+.2} m/d) | Neutral {:+.2e} s⁻¹ | La Niña {:+.2e} s⁻¹",
+                            kin.eq_pac_mean_divergence_active_s,
+                            kin.eq_pac_implied_upwelling_active_m_day,
+                            kin.eq_pac_mean_divergence_neutral_s,
+                            kin.eq_pac_mean_divergence_lanina_s
+                        ));
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.small_button("Export Kinematics CSV").clicked() {
+                                exp_kin_csv = true;
+                            }
+                            if ui.small_button("Export Kinematics JSON").clicked() {
+                                exp_kin_json = true;
+                            }
+                        });
+                        ui.separator();
+                        egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
+                            egui::Grid::new("pelagic_kinematics_grid")
+                                .striped(true)
+                                .spacing([10.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.strong("Current");
+                                    ui.strong("|V| (m/s)");
+                                    ui.strong("ζ (s⁻¹)");
+                                    ui.strong("∇·u (s⁻¹)");
+                                    ui.strong("Okubo-Weiss W");
+                                    ui.strong("ΔZ %");
+                                    ui.strong("Ro");
+                                    ui.strong("Regime");
+                                    ui.end_row();
+                                    for r in &kin.rows {
+                                        ui.small(&r.current_name);
+                                        ui.monospace(format!("{:.2}", r.speed_ms));
+                                        ui.monospace(format!("{:+.2e}", r.relative_vorticity_s));
+                                        ui.monospace(format!("{:+.2e}", r.divergence_s));
+                                        ui.monospace(format!("{:+.2e}", r.okubo_weiss_s2));
+                                        ui.monospace(format!("{:+.1}%", r.enstrophy_delta_pct));
+                                        ui.monospace(
+                                            r.rossby_number
+                                                .map(|v| format!("{v:.3}"))
+                                                .unwrap_or_else(|| "Eq.".to_string()),
+                                        );
+                                        ui.small(&r.regime_label);
+                                        ui.end_row();
+                                    }
+                                });
+                        });
                     }
                 });
             if !open {
@@ -2856,6 +2926,10 @@ impl PelagicGlobeApp {
                 self.export_enso_climatology_file(true);
             } else if exp_clim_json {
                 self.export_enso_climatology_file(false);
+            } else if exp_kin_csv {
+                self.export_kinematics_file(true);
+            } else if exp_kin_json {
+                self.export_kinematics_file(false);
             }
         }
         if self.show_about_window {
@@ -3008,6 +3082,53 @@ impl PelagicGlobeApp {
                     );
                 }
                 Err(e) => self.status_note = format!("ENSO climatology JSON export failed: {e}"),
+            }
+        }
+    }
+
+    fn export_kinematics_file(&mut self, csv: bool) {
+        let prefix = if self.export_prefix.trim().is_empty() {
+            "pelagic_globe"
+        } else {
+            self.export_prefix.trim()
+        };
+        let oni_key = (self.state.oni_celsius * 100.0).round() as i32;
+        let rep = if let Some((k, ref r)) = self.kinematics_cache {
+            if k == oni_key {
+                r.clone()
+            } else {
+                let fresh = compute_surface_kinematics_report(self.state.oni_celsius);
+                self.kinematics_cache = Some((oni_key, fresh.clone()));
+                fresh
+            }
+        } else {
+            let fresh = compute_surface_kinematics_report(self.state.oni_celsius);
+            self.kinematics_cache = Some((oni_key, fresh.clone()));
+            fresh
+        };
+        if csv {
+            let path = format!("{prefix}_surface_kinematics.csv");
+            match std::fs::write(&path, rep.to_csv()) {
+                Ok(()) => {
+                    self.status_note = format!(
+                        "Exported 13-current Okubo-Weiss kinematics CSV (ONI {:+.1}°C) -> {path}",
+                        rep.oni_celsius
+                    );
+                }
+                Err(e) => self.status_note = format!("Kinematics CSV export failed: {e}"),
+            }
+        } else {
+            let path = format!("{prefix}_surface_kinematics.json");
+            match serde_json::to_string_pretty(&rep).and_then(|j| {
+                std::fs::write(&path, j).map_err(serde_json::Error::io)
+            }) {
+                Ok(()) => {
+                    self.status_note = format!(
+                        "Exported 13-current Okubo-Weiss kinematics JSON (vort={}, strain={}) -> {path}",
+                        rep.vorticity_dominated_count, rep.strain_dominated_count
+                    );
+                }
+                Err(e) => self.status_note = format!("Kinematics JSON export failed: {e}"),
             }
         }
     }
@@ -3176,6 +3297,24 @@ impl PelagicGlobeApp {
                 subtitle: "Write Hann-windowed periodogram, AR(1) spectrum, return periods & episode catalog JSON".into(),
                 action: PelagicPaletteAction::ExportEnsoClimatologyJson,
             },
+            PelagicPaletteEntry {
+                category: "Analysis",
+                title: "Inspect Surface Kinematics, Vorticity & Okubo-Weiss Parameter".into(),
+                subtitle: "Evaluate relative vorticity, ∇·u, Okubo-Weiss W, Rossby Ro & Equatorial upwelling".into(),
+                action: PelagicPaletteAction::InspectSurfaceKinematics,
+            },
+            PelagicPaletteEntry {
+                category: "Export",
+                title: "Export Surface Kinematics & Okubo-Weiss CSV".into(),
+                subtitle: "Write 13-surface-current vorticity, divergence, W & Rossby number audit to CSV".into(),
+                action: PelagicPaletteAction::ExportKinematicsCsv,
+            },
+            PelagicPaletteEntry {
+                category: "Export",
+                title: "Export Surface Kinematics & Okubo-Weiss JSON".into(),
+                subtitle: "Write 13-current kinematics & Equatorial Pacific cold-tongue divergence JSON".into(),
+                action: PelagicPaletteAction::ExportKinematicsJson,
+            },
         ];
 
         for preset in ENSO_PRESETS {
@@ -3290,6 +3429,16 @@ impl PelagicGlobeApp {
             }
             PelagicPaletteAction::ExportEnsoClimatologyJson => {
                 self.export_enso_climatology_file(false);
+            }
+            PelagicPaletteAction::InspectSurfaceKinematics => {
+                self.basin_modal_tab = 3;
+                self.show_basin_budget_modal = true;
+            }
+            PelagicPaletteAction::ExportKinematicsCsv => {
+                self.export_kinematics_file(true);
+            }
+            PelagicPaletteAction::ExportKinematicsJson => {
+                self.export_kinematics_file(false);
             }
         }
     }
@@ -3437,6 +3586,9 @@ enum PelagicPaletteAction {
     InspectEnsoClimatology,
     ExportEnsoEpisodesCsv,
     ExportEnsoClimatologyJson,
+    InspectSurfaceKinematics,
+    ExportKinematicsCsv,
+    ExportKinematicsJson,
 }
 
 #[derive(Debug, Clone)]

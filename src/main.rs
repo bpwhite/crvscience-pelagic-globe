@@ -32,6 +32,7 @@ use pelagic_globe::enso::{
 };
 use pelagic_globe::globe_wgsl::build_spilhaus_globe_mesh;
 use pelagic_globe::icon::app_egui_icon;
+use pelagic_globe::kinematics::{compute_surface_kinematics_report, evaluate_point_kinematics};
 use pelagic_globe::raster::{
     fetch_live_noaa_erddap, load_raster_from_path, FieldSource, SatelliteRasterGrid,
 };
@@ -118,6 +119,18 @@ struct Cli {
     /// Export 1950–2026 NOAA CPC official El Niño / La Niña episode catalog CSV and exit
     #[arg(long)]
     dump_enso_episodes_csv: Option<PathBuf>,
+
+    /// Evaluate spherical relative vorticity, divergence, Okubo–Weiss W & Rossby number at `lon,lat`
+    #[arg(long, allow_hyphen_values = true)]
+    kinematics_at: Option<String>,
+
+    /// Export 13-surface-current Okubo–Weiss vorticity/strain & Equatorial Pacific divergence JSON and exit
+    #[arg(long)]
+    dump_kinematics_json: Option<PathBuf>,
+
+    /// Export 13-surface-current Okubo–Weiss vorticity/strain kinematics audit CSV and exit
+    #[arg(long)]
+    dump_kinematics_csv: Option<PathBuf>,
 
     /// Export a standalone conformal Spilhaus World Ocean SVG layer for the active ONI state
     #[arg(long)]
@@ -393,6 +406,62 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    if let Some(coord_str) = &cli.kinematics_at {
+        let parts: Vec<&str> = coord_str.split(',').collect();
+        if parts.len() != 2 {
+            eprintln!("Invalid --kinematics-at '{coord_str}'; expected 'lon,lat'");
+            std::process::exit(1);
+        }
+        let lon: f64 = parts[0].trim().parse().unwrap_or(0.0);
+        let lat: f64 = parts[1].trim().parse().unwrap_or(0.0);
+        let pt = evaluate_point_kinematics(lon, lat, snapshot.oni_celsius);
+        match serde_json::to_string_pretty(&pt) {
+            Ok(json) => println!("{json}"),
+            Err(err) => {
+                eprintln!("Failed to serialize point kinematics JSON: {err}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(path) = &cli.dump_kinematics_json {
+        let rep = compute_surface_kinematics_report(snapshot.oni_celsius);
+        let json = match serde_json::to_string_pretty(&rep) {
+            Ok(j) => j,
+            Err(err) => {
+                eprintln!("Failed to serialize kinematics JSON: {err}");
+                std::process::exit(1);
+            }
+        };
+        if let Err(err) = fs::write(path, json) {
+            eprintln!("Failed to write kinematics JSON {}: {err}", path.display());
+            std::process::exit(1);
+        }
+        println!(
+            "Wrote 13-current Okubo-Weiss kinematics JSON (ONI {:+.1} C, vort={}, strain={}) to {}",
+            rep.oni_celsius,
+            rep.vorticity_dominated_count,
+            rep.strain_dominated_count,
+            path.display()
+        );
+        return Ok(());
+    }
+
+    if let Some(path) = &cli.dump_kinematics_csv {
+        let rep = compute_surface_kinematics_report(snapshot.oni_celsius);
+        if let Err(err) = fs::write(path, rep.to_csv()) {
+            eprintln!("Failed to write kinematics CSV {}: {err}", path.display());
+            std::process::exit(1);
+        }
+        println!(
+            "Wrote 13-current Okubo-Weiss kinematics CSV (ONI {:+.1} C) to {}",
+            rep.oni_celsius,
+            path.display()
+        );
+        return Ok(());
+    }
+
     if let Some(path) = &cli.export_spilhaus_svg {
         if let Err(err) = fs::write(
             path,
@@ -599,6 +668,28 @@ mod tests {
         assert_eq!(
             parsed.dump_enso_episodes_csv,
             Some(PathBuf::from("exports/enso_episodes.csv"))
+        );
+    }
+
+    #[test]
+    fn cli_parses_surface_kinematics_flags() {
+        let parsed = Cli::try_parse_from([
+            "pelagic-globe",
+            "--kinematics-at=-72.0,35.5",
+            "--dump-kinematics-json",
+            "exports/kinematics.json",
+            "--dump-kinematics-csv",
+            "exports/kinematics.csv",
+        ])
+        .expect("clap parses kinematics flags");
+        assert_eq!(parsed.kinematics_at.as_deref(), Some("-72.0,35.5"));
+        assert_eq!(
+            parsed.dump_kinematics_json,
+            Some(PathBuf::from("exports/kinematics.json"))
+        );
+        assert_eq!(
+            parsed.dump_kinematics_csv,
+            Some(PathBuf::from("exports/kinematics.csv"))
         );
     }
 }

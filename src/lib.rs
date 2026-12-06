@@ -21,6 +21,7 @@ pub mod currents;
 pub mod enso;
 pub mod globe_wgsl;
 pub mod icon;
+pub mod kinematics;
 pub mod raster;
 pub mod spectral;
 pub mod spilhaus;
