@@ -36,6 +36,7 @@ use crate::raster::{
 };
 use crate::kinematics::{compute_surface_kinematics_report, SurfaceKinematicsReport};
 use crate::spectral::{compute_enso_climatology_report, EnsoClimatologyReport};
+use crate::thermodynamics::{compute_basin_thermodynamics_report, BasinThermodynamicsReport};
 use crate::spilhaus::{
     lonlat_to_spilhaus_norm, sample_boundary_seam, spilhaus_norm_to_lonlat,
     spilhaus_norm_to_lonlat_unclamped,
@@ -267,6 +268,7 @@ pub struct PelagicGlobeApp {
     pub drifter_ensemble_cache: Option<(i32, usize, i32, i32, LagrangianEnsembleReport)>,
     pub enso_climatology_cache: Option<EnsoClimatologyReport>,
     pub kinematics_cache: Option<(i32, SurfaceKinematicsReport)>,
+    pub thermodynamics_cache: Option<(i32, usize, i32, BasinThermodynamicsReport)>,
     pub command_palette_open: bool,
     command_palette_just_opened: bool,
     command_palette_query: String,
@@ -394,6 +396,7 @@ impl PelagicGlobeApp {
             drifter_ensemble_cache: None,
             enso_climatology_cache: None,
             kinematics_cache: None,
+            thermodynamics_cache: None,
             command_palette_open: false,
             command_palette_just_opened: false,
             command_palette_query: String::new(),
@@ -2623,6 +2626,8 @@ impl PelagicGlobeApp {
             let mut exp_clim_json = false;
             let mut exp_kin_csv = false;
             let mut exp_kin_json = false;
+            let mut exp_thermo_csv = false;
+            let mut exp_thermo_json = false;
             let mut recompute_drifters = false;
             if self.basin_modal_tab == 2 && self.enso_climatology_cache.is_none() {
                 self.enso_climatology_cache = Some(compute_enso_climatology_report());
@@ -2633,6 +2638,22 @@ impl PelagicGlobeApp {
             {
                 self.kinematics_cache =
                     Some((oni_key, compute_surface_kinematics_report(self.state.oni_celsius)));
+            }
+            if self.basin_modal_tab == 4
+                && self.thermodynamics_cache.as_ref().map_or(true, |c| {
+                    c.0 != self.state.year || c.1 != self.state.season_index || c.2 != oni_key
+                })
+            {
+                self.thermodynamics_cache = Some((
+                    self.state.year,
+                    self.state.season_index,
+                    oni_key,
+                    compute_basin_thermodynamics_report(
+                        self.state.year,
+                        self.state.season_index,
+                        self.state.oni_celsius,
+                    ),
+                ));
             }
             let days_key = (self.drifter_ensemble_days * 10.0).round() as i32;
             if self.basin_modal_tab == 1 {
@@ -2667,6 +2688,7 @@ impl PelagicGlobeApp {
                         ui.selectable_value(&mut self.basin_modal_tab, 1, "RK4 Lagrangian Drifter Ensemble");
                         ui.selectable_value(&mut self.basin_modal_tab, 2, "1950–2026 ENSO Spectrum & Episodes");
                         ui.selectable_value(&mut self.basin_modal_tab, 3, "Surface Kinematics & Okubo-Weiss");
+                        ui.selectable_value(&mut self.basin_modal_tab, 4, "Heat Content, WWV & Kelvin Waves");
                     });
                     ui.separator();
                     ui.label(
@@ -2850,7 +2872,8 @@ impl PelagicGlobeApp {
                                 });
                         });
                         }
-                    } else if let Some((_, ref kin)) = self.kinematics_cache {
+                    } else if self.basin_modal_tab == 3 {
+                        if let Some((_, ref kin)) = self.kinematics_cache {
                         ui.label(format!(
                             "13 Surface Currents (ONI {:+.1}°C): Vorticity-Dominated = {} | Strain-Dominated = {} | Mean Enstrophy = {:.2e} s⁻² | Max |ζ| = {:.2e} s⁻¹",
                             kin.oni_celsius,
@@ -2906,6 +2929,64 @@ impl PelagicGlobeApp {
                                     }
                                 });
                         });
+                        }
+                    } else if let Some((_, _, _, ref th)) = self.thermodynamics_cache {
+                        let a = &th.active_state;
+                        ui.label(format!(
+                            "Active Eq. Pacific (120°E–80°W, 5°S–5°N): WWV = {:.2}×10¹⁴ m³ (Δ {:+.2}) | OHC_300 = {:.1} ZJ (Δ {:+.2}) | Tilt W-E = {:+.1} m",
+                            a.wwv_total_1e14_m3,
+                            a.wwv_anomaly_1e14_m3,
+                            a.ohc_300m_zj,
+                            a.ohc_anomaly_zj,
+                            a.zonal_z20_tilt_we_m
+                        ));
+                        ui.label(format!(
+                            "1st Baroclinic Kelvin c₁ = {:.2} m/s | R_eq = {:.0} km | Kelvin Transit = {:.1} d | Rossby = {:.0} d | RO Cycle ≈ {:.1} mo | {}",
+                            a.baroclinic_c1_m_s,
+                            a.rossby_radius_eq_km,
+                            a.kelvin_transit_days,
+                            a.rossby_transit_days,
+                            a.recharge_oscillator_months,
+                            a.bjerknes_regime
+                        ));
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.small_button("Export WWV / OHC CSV").clicked() {
+                                exp_thermo_csv = true;
+                            }
+                            if ui.small_button("Export WWV / OHC JSON").clicked() {
+                                exp_thermo_json = true;
+                            }
+                        });
+                        ui.separator();
+                        egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
+                            egui::Grid::new("pelagic_thermo_grid")
+                                .striped(true)
+                                .spacing([9.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.strong("Episode");
+                                    ui.strong("ONI");
+                                    ui.strong("WWV (1e14)");
+                                    ui.strong("WWV_W/E");
+                                    ui.strong("OHC (ZJ)");
+                                    ui.strong("ΔZ20 W-E");
+                                    ui.strong("ΔSST W-E");
+                                    ui.strong("c₁ (m/s)");
+                                    ui.strong("Kelvin (d)");
+                                    ui.end_row();
+                                    for r in &th.episode_rows {
+                                        ui.small(&r.slug);
+                                        ui.monospace(format!("{:+.1}°C", r.oni_celsius));
+                                        ui.monospace(format!("{:.2}", r.wwv_total_1e14_m3));
+                                        ui.monospace(format!("{:.1}/{:.1}", r.wwv_west_1e14_m3, r.wwv_east_1e14_m3));
+                                        ui.monospace(format!("{:.1}", r.ohc_300m_zj));
+                                        ui.monospace(format!("{:+.0} m", r.zonal_z20_tilt_we_m));
+                                        ui.monospace(format!("{:+.2}°C", r.zonal_sst_grad_we_c));
+                                        ui.monospace(format!("{:.2}", r.baroclinic_c1_m_s));
+                                        ui.monospace(format!("{:.1}", r.kelvin_transit_days));
+                                        ui.end_row();
+                                    }
+                                });
+                        });
                     }
                 });
             if !open {
@@ -2930,6 +3011,10 @@ impl PelagicGlobeApp {
                 self.export_kinematics_file(true);
             } else if exp_kin_json {
                 self.export_kinematics_file(false);
+            } else if exp_thermo_csv {
+                self.export_thermodynamics_file(true);
+            } else if exp_thermo_json {
+                self.export_thermodynamics_file(false);
             }
         }
         if self.show_about_window {
@@ -3133,6 +3218,63 @@ impl PelagicGlobeApp {
         }
     }
 
+    fn export_thermodynamics_file(&mut self, csv: bool) {
+        let prefix = if self.export_prefix.trim().is_empty() {
+            "pelagic_globe"
+        } else {
+            self.export_prefix.trim()
+        };
+        let oni_key = (self.state.oni_celsius * 100.0).round() as i32;
+        let rep = if let Some((y, s, ok, ref cached)) = self.thermodynamics_cache {
+            if y == self.state.year && s == self.state.season_index && ok == oni_key {
+                cached.clone()
+            } else {
+                let fresh = compute_basin_thermodynamics_report(
+                    self.state.year,
+                    self.state.season_index,
+                    self.state.oni_celsius,
+                );
+                self.thermodynamics_cache =
+                    Some((self.state.year, self.state.season_index, oni_key, fresh.clone()));
+                fresh
+            }
+        } else {
+            let fresh = compute_basin_thermodynamics_report(
+                self.state.year,
+                self.state.season_index,
+                self.state.oni_celsius,
+            );
+            self.thermodynamics_cache =
+                Some((self.state.year, self.state.season_index, oni_key, fresh.clone()));
+            fresh
+        };
+        if csv {
+            let path = format!("{prefix}_basin_thermodynamics.csv");
+            match std::fs::write(&path, rep.to_csv()) {
+                Ok(()) => {
+                    self.status_note = format!(
+                        "Exported Tropical Pacific WWV/OHC & Kelvin-wave CSV (WWV={:.2}e14 m^3) -> {path}",
+                        rep.active_state.wwv_total_1e14_m3
+                    );
+                }
+                Err(e) => self.status_note = format!("Thermodynamics CSV export failed: {e}"),
+            }
+        } else {
+            let path = format!("{prefix}_basin_thermodynamics.json");
+            match serde_json::to_string_pretty(&rep).and_then(|j| {
+                std::fs::write(&path, j).map_err(serde_json::Error::io)
+            }) {
+                Ok(()) => {
+                    self.status_note = format!(
+                        "Exported Tropical Pacific WWV/OHC & Kelvin-wave JSON (c1={:.2} m/s) -> {path}",
+                        rep.active_state.baroclinic_c1_m_s
+                    );
+                }
+                Err(e) => self.status_note = format!("Thermodynamics JSON export failed: {e}"),
+            }
+        }
+    }
+
     fn build_palette_entries(&self) -> Vec<PelagicPaletteEntry> {
         let mut entries = vec![
             PelagicPaletteEntry {
@@ -3315,6 +3457,24 @@ impl PelagicGlobeApp {
                 subtitle: "Write 13-current kinematics & Equatorial Pacific cold-tongue divergence JSON".into(),
                 action: PelagicPaletteAction::ExportKinematicsJson,
             },
+            PelagicPaletteEntry {
+                category: "Analysis",
+                title: "Inspect Ocean Heat Content (OHC), WWV & Kelvin Wave Dynamics".into(),
+                subtitle: "Analyze Meinen-McPhaden WWV, 0-300 m OHC, 1st-baroclinic c1, R_eq & Bjerknes coupling".into(),
+                action: PelagicPaletteAction::InspectBasinThermodynamics,
+            },
+            PelagicPaletteEntry {
+                category: "Export",
+                title: "Export Tropical Pacific WWV, OHC & Kelvin Waves CSV".into(),
+                subtitle: "Write active + 11 historical ENSO episodes WWV/OHC/Kelvin-wave table to CSV".into(),
+                action: PelagicPaletteAction::ExportThermodynamicsCsv,
+            },
+            PelagicPaletteEntry {
+                category: "Export",
+                title: "Export Tropical Pacific WWV, OHC & Kelvin Waves JSON".into(),
+                subtitle: "Write active + 11 historical ENSO episodes thermodynamics & Bjerknes JSON".into(),
+                action: PelagicPaletteAction::ExportThermodynamicsJson,
+            },
         ];
 
         for preset in ENSO_PRESETS {
@@ -3439,6 +3599,16 @@ impl PelagicGlobeApp {
             }
             PelagicPaletteAction::ExportKinematicsJson => {
                 self.export_kinematics_file(false);
+            }
+            PelagicPaletteAction::InspectBasinThermodynamics => {
+                self.basin_modal_tab = 4;
+                self.show_basin_budget_modal = true;
+            }
+            PelagicPaletteAction::ExportThermodynamicsCsv => {
+                self.export_thermodynamics_file(true);
+            }
+            PelagicPaletteAction::ExportThermodynamicsJson => {
+                self.export_thermodynamics_file(false);
             }
         }
     }
@@ -3589,6 +3759,9 @@ enum PelagicPaletteAction {
     InspectSurfaceKinematics,
     ExportKinematicsCsv,
     ExportKinematicsJson,
+    InspectBasinThermodynamics,
+    ExportThermodynamicsCsv,
+    ExportThermodynamicsJson,
 }
 
 #[derive(Debug, Clone)]

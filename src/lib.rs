@@ -26,6 +26,7 @@ pub mod raster;
 pub mod spectral;
 pub mod spilhaus;
 pub mod storage;
+pub mod thermodynamics;
 
 pub use crate::coastlines::{WorldLandMask, CONTINENT_POLYLINES};
 use crate::currents::sample_velocity_ms;

@@ -33,6 +33,9 @@ use pelagic_globe::enso::{
 use pelagic_globe::globe_wgsl::build_spilhaus_globe_mesh;
 use pelagic_globe::icon::app_egui_icon;
 use pelagic_globe::kinematics::{compute_surface_kinematics_report, evaluate_point_kinematics};
+use pelagic_globe::thermodynamics::{
+    compute_basin_thermodynamics_report, evaluate_point_thermodynamics,
+};
 use pelagic_globe::raster::{
     fetch_live_noaa_erddap, load_raster_from_path, FieldSource, SatelliteRasterGrid,
 };
@@ -131,6 +134,18 @@ struct Cli {
     /// Export 13-surface-current Okubo–Weiss vorticity/strain kinematics audit CSV and exit
     #[arg(long)]
     dump_kinematics_csv: Option<PathBuf>,
+
+    /// Evaluate point upper-ocean heat content (0-300 m OHC), TCHP (>26°C) & baroclinic c1 at `lon,lat`
+    #[arg(long, allow_hyphen_values = true)]
+    ohc_at: Option<String>,
+
+    /// Export Tropical Pacific WWV, OHC_300, Kelvin/Rossby wave transit & Bjerknes coupling JSON and exit
+    #[arg(long)]
+    dump_thermodynamics_json: Option<PathBuf>,
+
+    /// Export Tropical Pacific WWV, OHC_300, Kelvin/Rossby wave transit & Bjerknes coupling CSV and exit
+    #[arg(long)]
+    dump_thermodynamics_csv: Option<PathBuf>,
 
     /// Export a standalone conformal Spilhaus World Ocean SVG layer for the active ONI state
     #[arg(long)]
@@ -462,6 +477,75 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    if let Some(coord_str) = &cli.ohc_at {
+        let parts: Vec<&str> = coord_str.split(',').collect();
+        if parts.len() != 2 {
+            eprintln!("Invalid --ohc-at '{coord_str}'; expected 'lon,lat'");
+            std::process::exit(1);
+        }
+        let lon: f64 = parts[0].trim().parse().unwrap_or(0.0);
+        let lat: f64 = parts[1].trim().parse().unwrap_or(0.0);
+        let pt = evaluate_point_thermodynamics(
+            lon,
+            lat,
+            snapshot.year,
+            snapshot.season_index,
+            snapshot.oni_celsius,
+        );
+        match serde_json::to_string_pretty(&pt) {
+            Ok(json) => println!("{json}"),
+            Err(err) => {
+                eprintln!("Failed to serialize point thermodynamics JSON: {err}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(path) = &cli.dump_thermodynamics_json {
+        let rep = compute_basin_thermodynamics_report(
+            snapshot.year,
+            snapshot.season_index,
+            snapshot.oni_celsius,
+        );
+        let json = match serde_json::to_string_pretty(&rep) {
+            Ok(j) => j,
+            Err(err) => {
+                eprintln!("Failed to serialize thermodynamics JSON: {err}");
+                std::process::exit(1);
+            }
+        };
+        if let Err(err) = fs::write(path, json) {
+            eprintln!("Failed to write thermodynamics JSON {}: {err}", path.display());
+            std::process::exit(1);
+        }
+        println!(
+            "Wrote Tropical Pacific WWV/OHC & Kelvin-wave thermodynamics JSON (WWV={:.2}e14 m^3, c1={:.2} m/s) to {}",
+            rep.active_state.wwv_total_1e14_m3,
+            rep.active_state.baroclinic_c1_m_s,
+            path.display()
+        );
+        return Ok(());
+    }
+
+    if let Some(path) = &cli.dump_thermodynamics_csv {
+        let rep = compute_basin_thermodynamics_report(
+            snapshot.year,
+            snapshot.season_index,
+            snapshot.oni_celsius,
+        );
+        if let Err(err) = fs::write(path, rep.to_csv()) {
+            eprintln!("Failed to write thermodynamics CSV {}: {err}", path.display());
+            std::process::exit(1);
+        }
+        println!(
+            "Wrote Tropical Pacific WWV/OHC & Kelvin-wave thermodynamics CSV (ONI {:+.1} C) to {}",
+            rep.active_state.oni_celsius,
+            path.display()
+        );
+        return Ok(());
+    }
+
     if let Some(path) = &cli.export_spilhaus_svg {
         if let Err(err) = fs::write(
             path,
@@ -690,6 +774,28 @@ mod tests {
         assert_eq!(
             parsed.dump_kinematics_csv,
             Some(PathBuf::from("exports/kinematics.csv"))
+        );
+    }
+
+    #[test]
+    fn cli_parses_thermodynamics_flags() {
+        let parsed = Cli::try_parse_from([
+            "pelagic-globe",
+            "--ohc-at=150.0,0.0",
+            "--dump-thermodynamics-json",
+            "exports/thermo.json",
+            "--dump-thermodynamics-csv",
+            "exports/thermo.csv",
+        ])
+        .expect("clap parses thermodynamics flags");
+        assert_eq!(parsed.ohc_at.as_deref(), Some("150.0,0.0"));
+        assert_eq!(
+            parsed.dump_thermodynamics_json,
+            Some(PathBuf::from("exports/thermo.json"))
+        );
+        assert_eq!(
+            parsed.dump_thermodynamics_csv,
+            Some(PathBuf::from("exports/thermo.csv"))
         );
     }
 }
