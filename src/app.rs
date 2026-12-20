@@ -19,6 +19,7 @@
 
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
+use crate::air_sea::{compute_air_sea_ekman_report, AirSeaEkmanReport};
 use crate::coastlines::{WorldLandMask, CONTINENT_POLYLINES};
 use crate::currents::{
     compute_current_enso_budget, compute_lagrangian_ensemble_report, sample_velocity_ms,
@@ -269,6 +270,7 @@ pub struct PelagicGlobeApp {
     pub enso_climatology_cache: Option<EnsoClimatologyReport>,
     pub kinematics_cache: Option<(i32, SurfaceKinematicsReport)>,
     pub thermodynamics_cache: Option<(i32, usize, i32, BasinThermodynamicsReport)>,
+    pub air_sea_cache: Option<(i32, usize, i32, AirSeaEkmanReport)>,
     pub command_palette_open: bool,
     command_palette_just_opened: bool,
     command_palette_query: String,
@@ -397,6 +399,7 @@ impl PelagicGlobeApp {
             enso_climatology_cache: None,
             kinematics_cache: None,
             thermodynamics_cache: None,
+            air_sea_cache: None,
             command_palette_open: false,
             command_palette_just_opened: false,
             command_palette_query: String::new(),
@@ -2628,6 +2631,8 @@ impl PelagicGlobeApp {
             let mut exp_kin_json = false;
             let mut exp_thermo_csv = false;
             let mut exp_thermo_json = false;
+            let mut exp_air_sea_csv = false;
+            let mut exp_air_sea_json = false;
             let mut recompute_drifters = false;
             if self.basin_modal_tab == 2 && self.enso_climatology_cache.is_none() {
                 self.enso_climatology_cache = Some(compute_enso_climatology_report());
@@ -2649,6 +2654,22 @@ impl PelagicGlobeApp {
                     self.state.season_index,
                     oni_key,
                     compute_basin_thermodynamics_report(
+                        self.state.year,
+                        self.state.season_index,
+                        self.state.oni_celsius,
+                    ),
+                ));
+            }
+            if self.basin_modal_tab == 5
+                && self.air_sea_cache.as_ref().map_or(true, |c| {
+                    c.0 != self.state.year || c.1 != self.state.season_index || c.2 != oni_key
+                })
+            {
+                self.air_sea_cache = Some((
+                    self.state.year,
+                    self.state.season_index,
+                    oni_key,
+                    compute_air_sea_ekman_report(
                         self.state.year,
                         self.state.season_index,
                         self.state.oni_celsius,
@@ -2683,12 +2704,13 @@ impl PelagicGlobeApp {
                 .max_height(550.0)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.selectable_value(&mut self.basin_modal_tab, 0, "Niño Boxes & 14-Current Budget");
                         ui.selectable_value(&mut self.basin_modal_tab, 1, "RK4 Lagrangian Drifter Ensemble");
                         ui.selectable_value(&mut self.basin_modal_tab, 2, "1950–2026 ENSO Spectrum & Episodes");
                         ui.selectable_value(&mut self.basin_modal_tab, 3, "Surface Kinematics & Okubo-Weiss");
                         ui.selectable_value(&mut self.basin_modal_tab, 4, "Heat Content, WWV & Kelvin Waves");
+                        ui.selectable_value(&mut self.basin_modal_tab, 5, "Ekman Upwelling & Air-Sea Fluxes");
                     });
                     ui.separator();
                     ui.label(
@@ -2987,6 +3009,74 @@ impl PelagicGlobeApp {
                                     }
                                 });
                         });
+                    } else if let Some((_, _, _, ref air)) = self.air_sea_cache {
+                        ui.label(format!(
+                            "EBUS Mean Bakun CUI: {:+.1} m³/s/100m (Δ {:+.1} vs Neutral)  |  Eq. Cold-Tongue w_E: {:+.3} m/d (Δ {:+.3})  |  Tropical Latent Loss: {:.1} W/m²",
+                            air.ebus_mean_cui_m3_s_100m,
+                            air.ebus_mean_delta_cui_m3_s_100m,
+                            air.cold_tongue_ekman_pumping_m_day,
+                            air.cold_tongue_delta_pumping_m_day,
+                            air.mean_tropical_latent_loss_w_m2
+                        ));
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.small_button("Export Ekman & Air-Sea CSV").clicked() {
+                                exp_air_sea_csv = true;
+                            }
+                            if ui.small_button("Export Ekman & Air-Sea JSON").clicked() {
+                                exp_air_sea_json = true;
+                            }
+                        });
+                        ui.separator();
+                        egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
+                            egui::Grid::new("pelagic_air_sea_grid")
+                                .striped(true)
+                                .spacing([9.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.strong("Upwelling / Reference System");
+                                    ui.strong("SST");
+                                    ui.strong("|U10|");
+                                    ui.strong("w_E (m/d)");
+                                    ui.strong("Δw_E");
+                                    ui.strong("Bakun CUI");
+                                    ui.strong("Q_L (W/m²)");
+                                    ui.strong("Q_net");
+                                    ui.end_row();
+                                    for r in &air.upwelling_systems {
+                                        ui.small(&r.name);
+                                        ui.monospace(format!("{:.1}°C", r.sst_celsius));
+                                        ui.monospace(format!("{:.1} m/s", r.wind_speed_ms));
+                                        ui.monospace(format!("{:+.3}", r.ekman_pumping_m_day));
+                                        ui.monospace(format!("{:+.3}", r.delta_ekman_pumping_m_day));
+                                        ui.monospace(format!("{:+.1}", r.bakun_cui_m3_s_100m));
+                                        ui.monospace(format!("{:.0}", r.latent_heat_loss_w_m2));
+                                        ui.monospace(format!("{:+.0}", r.net_surface_heat_flux_w_m2));
+                                        ui.end_row();
+                                    }
+                                });
+                            ui.add_space(8.0);
+                            ui.strong("Subtropical Gyre Sverdrup Interior Transport (Sv)");
+                            egui::Grid::new("pelagic_sverdrup_grid")
+                                .striped(true)
+                                .spacing([10.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.strong("Basin Gyre");
+                                    ui.strong("Lat");
+                                    ui.strong("curl τ (1e-7)");
+                                    ui.strong("V_S (Sv)");
+                                    ui.strong("ΔV_S vs Neu");
+                                    ui.strong("Sense");
+                                    ui.end_row();
+                                    for g in &air.sverdrup_gyres {
+                                        ui.small(&g.basin);
+                                        ui.monospace(format!("{:+.0}°", g.latitude_deg));
+                                        ui.monospace(format!("{:+.2}", g.mean_wind_stress_curl_1e7_n_m3));
+                                        ui.monospace(format!("{:+.1}", g.sverdrup_transport_sv));
+                                        ui.monospace(format!("{:+.1}", g.delta_sverdrup_sv));
+                                        ui.small(&g.gyre_sense);
+                                        ui.end_row();
+                                    }
+                                });
+                        });
                     }
                 });
             if !open {
@@ -3015,6 +3105,10 @@ impl PelagicGlobeApp {
                 self.export_thermodynamics_file(true);
             } else if exp_thermo_json {
                 self.export_thermodynamics_file(false);
+            } else if exp_air_sea_csv {
+                self.export_air_sea_file(true);
+            } else if exp_air_sea_json {
+                self.export_air_sea_file(false);
             }
         }
         if self.show_about_window {
@@ -3275,6 +3369,63 @@ impl PelagicGlobeApp {
         }
     }
 
+    fn export_air_sea_file(&mut self, csv: bool) {
+        let prefix = if self.export_prefix.trim().is_empty() {
+            "pelagic_globe"
+        } else {
+            self.export_prefix.trim()
+        };
+        let oni_key = (self.state.oni_celsius * 100.0).round() as i32;
+        let rep = if let Some((y, s, ok, ref cached)) = self.air_sea_cache {
+            if y == self.state.year && s == self.state.season_index && ok == oni_key {
+                cached.clone()
+            } else {
+                let fresh = compute_air_sea_ekman_report(
+                    self.state.year,
+                    self.state.season_index,
+                    self.state.oni_celsius,
+                );
+                self.air_sea_cache =
+                    Some((self.state.year, self.state.season_index, oni_key, fresh.clone()));
+                fresh
+            }
+        } else {
+            let fresh = compute_air_sea_ekman_report(
+                self.state.year,
+                self.state.season_index,
+                self.state.oni_celsius,
+            );
+            self.air_sea_cache =
+                Some((self.state.year, self.state.season_index, oni_key, fresh.clone()));
+            fresh
+        };
+        if csv {
+            let path = format!("{prefix}_air_sea_ekman.csv");
+            match std::fs::write(&path, rep.to_csv()) {
+                Ok(()) => {
+                    self.status_note = format!(
+                        "Exported EBUS Ekman/Bakun & Air-Sea CSV (CUI={:.1}) -> {path}",
+                        rep.ebus_mean_cui_m3_s_100m
+                    );
+                }
+                Err(e) => self.status_note = format!("Air-Sea CSV export failed: {e}"),
+            }
+        } else {
+            let path = format!("{prefix}_air_sea_ekman.json");
+            match serde_json::to_string_pretty(&rep).and_then(|j| {
+                std::fs::write(&path, j).map_err(serde_json::Error::io)
+            }) {
+                Ok(()) => {
+                    self.status_note = format!(
+                        "Exported EBUS Ekman/Bakun & Sverdrup JSON (Eq w_E={:+.3} m/d) -> {path}",
+                        rep.cold_tongue_ekman_pumping_m_day
+                    );
+                }
+                Err(e) => self.status_note = format!("Air-Sea JSON export failed: {e}"),
+            }
+        }
+    }
+
     fn build_palette_entries(&self) -> Vec<PelagicPaletteEntry> {
         let mut entries = vec![
             PelagicPaletteEntry {
@@ -3475,6 +3626,24 @@ impl PelagicGlobeApp {
                 subtitle: "Write active + 11 historical ENSO episodes thermodynamics & Bjerknes JSON".into(),
                 action: PelagicPaletteAction::ExportThermodynamicsJson,
             },
+            PelagicPaletteEntry {
+                category: "Analysis",
+                title: "Inspect Ekman Upwelling, Bakun CUI, Sverdrup Gyres & Air-Sea Fluxes".into(),
+                subtitle: "Evaluate Humboldt/California/Benguela/Canary EBUS, Sverdrup Sv & COARE heat budget".into(),
+                action: PelagicPaletteAction::InspectAirSeaEkman,
+            },
+            PelagicPaletteEntry {
+                category: "Export",
+                title: "Export Ekman Upwelling & Air-Sea Heat Flux CSV".into(),
+                subtitle: "Write 4 EBUS + Equatorial/ACC Ekman pumping, Bakun CUI & bulk heat fluxes CSV".into(),
+                action: PelagicPaletteAction::ExportAirSeaCsv,
+            },
+            PelagicPaletteEntry {
+                category: "Export",
+                title: "Export Ekman Upwelling, Sverdrup Gyres & Air-Sea JSON".into(),
+                subtitle: "Write full EBUS Bakun CUI, Sverdrup gyre Sv & COARE bulk air-sea flux JSON".into(),
+                action: PelagicPaletteAction::ExportAirSeaJson,
+            },
         ];
 
         for preset in ENSO_PRESETS {
@@ -3609,6 +3778,16 @@ impl PelagicGlobeApp {
             }
             PelagicPaletteAction::ExportThermodynamicsJson => {
                 self.export_thermodynamics_file(false);
+            }
+            PelagicPaletteAction::InspectAirSeaEkman => {
+                self.basin_modal_tab = 5;
+                self.show_basin_budget_modal = true;
+            }
+            PelagicPaletteAction::ExportAirSeaCsv => {
+                self.export_air_sea_file(true);
+            }
+            PelagicPaletteAction::ExportAirSeaJson => {
+                self.export_air_sea_file(false);
             }
         }
     }
@@ -3762,6 +3941,9 @@ enum PelagicPaletteAction {
     InspectBasinThermodynamics,
     ExportThermodynamicsCsv,
     ExportThermodynamicsJson,
+    InspectAirSeaEkman,
+    ExportAirSeaCsv,
+    ExportAirSeaJson,
 }
 
 #[derive(Debug, Clone)]

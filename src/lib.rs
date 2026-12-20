@@ -15,6 +15,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod air_sea;
 pub mod app;
 pub mod coastlines;
 pub mod currents;

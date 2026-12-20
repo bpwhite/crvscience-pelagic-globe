@@ -20,6 +20,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use clap::Parser;
+use pelagic_globe::air_sea::{compute_air_sea_ekman_report, evaluate_point_air_sea};
 use pelagic_globe::app::{render_headless_screenshot, PelagicGlobeApp};
 use pelagic_globe::coastlines::WorldLandMask;
 use pelagic_globe::currents::{
@@ -146,6 +147,18 @@ struct Cli {
     /// Export Tropical Pacific WWV, OHC_300, Kelvin/Rossby wave transit & Bjerknes coupling CSV and exit
     #[arg(long)]
     dump_thermodynamics_csv: Option<PathBuf>,
+
+    /// Evaluate surface wind stress, Ekman pumping/depth & COARE bulk air-sea heat fluxes at `lon,lat`
+    #[arg(long, allow_hyphen_values = true)]
+    air_sea_at: Option<String>,
+
+    /// Export global EBUS Bakun Upwelling Index, Equatorial Ekman pumping, Sverdrup gyres & air-sea heat flux JSON and exit
+    #[arg(long)]
+    dump_air_sea_json: Option<PathBuf>,
+
+    /// Export global EBUS Bakun Upwelling Index, Equatorial Ekman pumping & air-sea heat flux CSV and exit
+    #[arg(long)]
+    dump_air_sea_csv: Option<PathBuf>,
 
     /// Export a standalone conformal Spilhaus World Ocean SVG layer for the active ONI state
     #[arg(long)]
@@ -546,6 +559,75 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    if let Some(coord_str) = &cli.air_sea_at {
+        let parts: Vec<&str> = coord_str.split(',').collect();
+        if parts.len() != 2 {
+            eprintln!("Invalid --air-sea-at '{coord_str}'; expected 'lon,lat'");
+            std::process::exit(1);
+        }
+        let lon: f64 = parts[0].trim().parse().unwrap_or(0.0);
+        let lat: f64 = parts[1].trim().parse().unwrap_or(0.0);
+        let pt = evaluate_point_air_sea(
+            lon,
+            lat,
+            snapshot.year,
+            snapshot.season_index,
+            snapshot.oni_celsius,
+        );
+        match serde_json::to_string_pretty(&pt) {
+            Ok(json) => println!("{json}"),
+            Err(err) => {
+                eprintln!("Failed to serialize air-sea JSON: {err}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(path) = &cli.dump_air_sea_json {
+        let rep = compute_air_sea_ekman_report(
+            snapshot.year,
+            snapshot.season_index,
+            snapshot.oni_celsius,
+        );
+        let json = match serde_json::to_string_pretty(&rep) {
+            Ok(j) => j,
+            Err(err) => {
+                eprintln!("Failed to serialize air-sea JSON: {err}");
+                std::process::exit(1);
+            }
+        };
+        if let Err(err) = fs::write(path, json) {
+            eprintln!("Failed to write air-sea JSON {}: {err}", path.display());
+            std::process::exit(1);
+        }
+        println!(
+            "Wrote EBUS Ekman/Bakun & Sverdrup Air-Sea JSON (EBUS CUI={:.1}, Eq w_E={:+.3} m/d) to {}",
+            rep.ebus_mean_cui_m3_s_100m,
+            rep.cold_tongue_ekman_pumping_m_day,
+            path.display()
+        );
+        return Ok(());
+    }
+
+    if let Some(path) = &cli.dump_air_sea_csv {
+        let rep = compute_air_sea_ekman_report(
+            snapshot.year,
+            snapshot.season_index,
+            snapshot.oni_celsius,
+        );
+        if let Err(err) = fs::write(path, rep.to_csv()) {
+            eprintln!("Failed to write air-sea CSV {}: {err}", path.display());
+            std::process::exit(1);
+        }
+        println!(
+            "Wrote EBUS Ekman/Bakun & Air-Sea CSV (ONI {:+.1} C) to {}",
+            rep.oni_celsius,
+            path.display()
+        );
+        return Ok(());
+    }
+
     if let Some(path) = &cli.export_spilhaus_svg {
         if let Err(err) = fs::write(
             path,
@@ -796,6 +878,28 @@ mod tests {
         assert_eq!(
             parsed.dump_thermodynamics_csv,
             Some(PathBuf::from("exports/thermo.csv"))
+        );
+    }
+
+    #[test]
+    fn cli_parses_air_sea_ekman_flags() {
+        let parsed = Cli::try_parse_from([
+            "pelagic-globe",
+            "--air-sea-at=-77.5,-12.5",
+            "--dump-air-sea-json",
+            "exports/air_sea.json",
+            "--dump-air-sea-csv",
+            "exports/air_sea.csv",
+        ])
+        .expect("clap parses air-sea ekman flags");
+        assert_eq!(parsed.air_sea_at.as_deref(), Some("-77.5,-12.5"));
+        assert_eq!(
+            parsed.dump_air_sea_json,
+            Some(PathBuf::from("exports/air_sea.json"))
+        );
+        assert_eq!(
+            parsed.dump_air_sea_csv,
+            Some(PathBuf::from("exports/air_sea.csv"))
         );
     }
 }
